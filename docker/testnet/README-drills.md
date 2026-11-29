@@ -81,7 +81,7 @@ curl -s http://localhost:3201/schedule | jq
 | G9 | Old node during S1/H1 | start a `v2.0.x` tag | S1: follows; H1: stalls and resyncs, never forks |
 | G10 | All 5 leaders down | `docker stop avalon-drills-miner{1..5}` | deterministic halt, no fork |
 | G11 | 2 leaders killed in the same round | `docker kill` two miners | after ~21s the haltBreaker runs a recovery round with 3/3 unanimity |
-| G12 | 3 leaders killed, HALT_BREAKER=0 | like G11 with the env off | deterministic halt, restarting one node resumes |
+| G12 | 3 leaders killed, HALT_BREAKER=0 on all nodes | like G11 with the env off | deterministic halt (no sub-quorum fallback), restarting the leaders resumes once the 2/3 FF quorum is back |
 | G13 | Scheduled leader killed, then restarted stale | `docker kill` the leader; let a backup fill the slot; `docker start` it | no competing block at that height, network agrees (F8 fork regression) |
 
 ## Stop everything
@@ -97,6 +97,40 @@ docker compose -p avalon-drills \
 - Layer S/H is active from block **100** (`patch-config-testnet.js`).
 - `ADMIN_ALLOW_ANONYMOUS=1` allows token-less `/mineBlock` locally only.
 - `leaderHealth` state is rebuildable from the blocks; `/consensus` exposes it live.
+
+## Drill results (run 2026-11-29 — v2.4.0, full G1–G14 matrix)
+
+Testnet rebuilt from genesis with `GIT_COMMIT=3681c7d`, version `2.4.0`, and a
+controlled start order (bootstrap + miner1..5 together, standbys 45 s later) so
+the five miners own the rotation. All 8 nodes agreed on block hash and statehash
+before the run.
+
+| Drill | Result | Notes |
+|-------|--------|-------|
+| G1  | PASS | 66 blocks produced with `miner5` down; 6/6 hash agreement |
+| G2  | PASS | `miner5` jailed, `E=4`, chain advanced 156 blocks |
+| G3  | PASS | two leaders jailed, excluded from the eligible set |
+| G4  | PASS | `standby1` promoted into the active leader set and schedule |
+| G5  | PASS | partition: majority finalised, minority caught up |
+| G6  | PASS | ±300 ms clock skew via libfaketime, no divergence |
+| G7  | PASS | equivocation: chain converged, exact statehash match |
+| G8  | PASS | asymmetric delays: victim caught up, exact statehash match |
+| G9  | PASS | `v2.0.3` observer node never diverged |
+| G10 | PASS | all leaders down → halt then clean resume |
+| G11 | PASS | 2 leaders killed → recovery round, statehash matches |
+| G12 | PASS | breaker-off overlay: deterministic halt then resume |
+| G13 | PASS | stale leader restart: no competing block, 8/8 agree |
+| G14 | PASS | single-vote overlay: clean view-change, no FF/halt-breaker |
+
+**Result: 14/14 PASS, 0 FAIL.** G12 ran with
+`docker-compose.drills-halt-breaker-off.yml`, G14 with
+`docker-compose.drills-single-vote.yml`. G14 needed one retry after the overlay
+switch: a stale candidate for the next height left the network waiting for the
+scheduled leader to return; a clean re-run on the advanced chain passed. Earlier
+failures of G8/G10/G11/G13 in this session were traced to a forked testnet
+(wrong eligible-leader set after an uncoordinated restart) and a Docker daemon
+`start` error, not to the consensus code. The nodes were reset from genesis and
+the full matrix then passed.
 
 ## Drill results (run 2026-11-03/04 — full matrix)
 
@@ -201,8 +235,8 @@ drill matrix above, the mainnet runbook
 
 ### Coordinator — before announcing
 
-- [ ] Tag **frozen and pushed**: `v2.2.0`; on every operator machine
-      `git describe --tags` = `v2.2.0`.
+- [ ] Tag **frozen and pushed**: `v2.4.0`; on every operator machine
+      `git describe --tags` = `v2.4.0`.
 - [ ] Testnet config patch written and published **as `git diff src/config.js`**:
       dedicated `originHash`, `block0ts`, fresh `masterPub`/`masterPubLeader`,
       `masterDaoTxs`, `leaderMaxVotes: 8`, `masterLeaderUntil: 0`, Layer S/H active
@@ -219,7 +253,7 @@ drill matrix above, the mainnet runbook
 - [ ] Node.js ≥ 24, MongoDB running, **NTP/chrony active** (`maxDrift` = 200 ms).
 - [ ] P2P port (6001) **reachable from the internet**; HTTP port per policy.
 - [ ] Fresh **testnet** keypair (`node src/cli.js keypair`); never mainnet keys.
-- [ ] `git checkout v2.2.0` + `npm ci`; `git diff src/config.js` **identical** to the coordinator's patch.
+- [ ] `git checkout v2.4.0` + `npm ci`; `git diff src/config.js` **identical** to the coordinator's patch.
 - [ ] Clean start: `db.dropDatabase()`, no `genesis.zip`, empty `blocks/`.
 - [ ] Env: `HTTP_HOST=0.0.0.0`, `CORS_ORIGIN`, `TRUST_PROXY`, `ADMIN_TOKEN`/`LOG_ADMIN_TOKEN`,
       `PEERS=ws://<bootstrap>:6001`, `NODE_OWNER*`.

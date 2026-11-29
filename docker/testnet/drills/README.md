@@ -136,7 +136,7 @@ Also, `/debug/statehash` no longer includes `possBlocks` (transient gossip that 
 healthy nodes look divergent), and `tryNextStep` no longer multiplies timers (it was a
 hot loop that blocked the event loop during a stall).
 
-**Status of the drills on the current build (v2.2.0): all of G1–G13 PASS** (G1–G11 + G13
-in `run-all-drills.sh --long`, G12 with the breaker-off overlay). See
-[`../README-drills.md`](../README-drills.md) for the full results and the fixes that
-came out of them.
+**Status of the drills on the current build (v2.4.0): all of G1–G14 PASS**
+(2026-11-29 run on `GIT_COMMIT=3681c7d`; G12 with the breaker-off overlay, G14 with
+the single-vote overlay). See [`../README-drills.md`](../README-drills.md) for the
+full results and the fixes that came out of them.

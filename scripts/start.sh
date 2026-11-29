@@ -74,7 +74,9 @@ export NODE_OWNER_PRIV=34EpMEDFJwKbxaF7FhhLyEe3AhpM4dwHMLVfs4JyRto5
 # Consensus — Layer S/H (see doc/mainnet-deployment-and-rollback.md)
 # QC_SHADOW=1 enables the read-only vote-ledger observer (certifies, never refuses)
 #export QC_SHADOW=1
-# HALT_BREAKER=0 disables the halt-breaker recovery round on this node (liveness only)
+# HALT_BREAKER=0 disables ONLY the halt-breaker recovery round on this node.
+# It never lowers the FF quorum (still 2/3) and must be uniform across nodes;
+# leave it unset on mainnet.
 #export HALT_BREAKER=0
 # NOTE: the S1' gates singleVote / qcEnforce are CHAIN config (config.history), not
 # env — a lone node flipping either would refuse its own votes and diverge. Set them

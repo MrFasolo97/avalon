@@ -1,6 +1,7 @@
 #!/bin/bash
-# G12: 3 leaders killed with HALT_BREAKER=0.
-# Expected: deterministic halt, then restart one node resumes the chain.
+# G12: 3 leaders killed with HALT_BREAKER=0 on EVERY node.
+# Expected: deterministic halt (no sub-quorum fallback), then restarting the
+# leaders resumes the chain once the normal 2/3 FF quorum (4/5) is available.
 #
 # This script assumes the testnet was launched with:
 #   -f docker-compose.drills-halt-breaker-off.yml

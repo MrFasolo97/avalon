@@ -32,6 +32,7 @@ if (typeof global.leaderHealth === 'undefined')
     global.leaderHealth = { snapshot: () => ({}) }
 
 const consensus = require('../src/consensus')
+const events = require('../src/events')
 
 let passed = 0
 let failed = 0
@@ -211,13 +212,16 @@ test('HALT_BREAKER=0 disables the breaker even when chain config enables it', ()
     }
 })
 
-test('FF majority fallback applies signed votes when HALT_BREAKER=0', () => {
+test('partition + honest monotone re-vote cannot finalize two blocks with HALT_BREAKER=0', () => {
     reset()
     const savedEnv = process.env.HALT_BREAKER
     const savedQuorumMin = config.quorumMin
     const savedFallback = config.forceFinalizeFallback
     const savedThreshold = consensus._getQuorumThreshold
     const savedRun = consensus.runHaltBreaker
+    const savedLeaderKey = consensus.getActiveLeaderKey
+    const savedActive = consensus.activeLeaders
+    const savedEligible = consensus.eligibleLeaders
     try {
         process.env.HALT_BREAKER = '0'
         config.haltBreaker = true
@@ -225,25 +229,55 @@ test('FF majority fallback applies signed votes when HALT_BREAKER=0', () => {
         config.forceFinalizeFallback = false
         consensus._getQuorumThreshold = () => 4
         consensus.runHaltBreaker = () => { throw new Error('halt breaker must stay off') }
-        const eligible = ['alice', 'bob', 'carol', 'dave', 'erin']
-        consensus.activeLeaders = () => eligible
-        consensus.eligibleLeaders = () => eligible
+        consensus.getActiveLeaderKey = () => 'pub'
 
-        const blockA = { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 }
-        const blockB = { _id: 1, hash: 'b', miner: 'bob', timestamp: 2000 }
+        const leaders = ['l1', 'l2', 'l3', 'l4', 'l5']
+        consensus.activeLeaders = () => leaders
+        consensus.eligibleLeaders = () => leaders
+
+        // B has the better rank, so l1's A -> B re-vote is honest and monotone.
+        const blockA = { _id: 1, hash: 'a', miner: 'alice', timestamp: 2000 }
+        const blockB = { _id: 1, hash: 'b', miner: 'bob', timestamp: 1000 }
         consensus.possBlocks = [{ block: blockA }, { block: blockB }]
-        consensus.ffProposals = {
+        const proposals = () => ({ a: { block: blockA }, b: { block: blockB } })
+
+        // Partition A never sees the re-vote: l1, l2 and l3 vote for A.
+        const sideA = {
             height: 1,
-            proposals: { a: { block: blockA }, b: { block: blockB } },
-            // 3/5 signed votes: an absolute majority but below the 4-vote quorum.
-            respondents: { alice: 'a', bob: 'a', carol: 'a', dave: 'b', erin: 'b' }
+            proposals: proposals(),
+            respondents: { l1: 'a', l2: 'a', l3: 'a' }
         }
+        // Partition B receives the honest monotone re-vote from the SAME l1.
+        const sideB = {
+            height: 1,
+            proposals: proposals(),
+            respondents: { l1: 'a', l4: 'b', l5: 'b' }
+        }
+        assert.strictEqual(consensus.ffBetter(1, 'b', 'a'), true)
+
+        events._reset()
+        consensus.ffProposals = sideB
+        consensus.handleForceFinalizeProposal({ s: { n: 'l1' }, d: { height: 1, hash: 'b' } })
+        assert.strictEqual(sideB.respondents.l1, 'b', 'the honest re-vote must be accepted')
+        assert.strictEqual(sideA.respondents.l1, 'a', 'the first vote stays on the other side of the partition')
+
+        // Each side now has 3 signed votes for a DIFFERENT block: an absolute
+        // majority, but below the 2/3 quorum (4/5). Neither side may finalize.
+        assert.strictEqual(Object.keys(sideA.respondents).length, 3)
+        assert.strictEqual(Object.keys(sideB.respondents).length, 3)
 
         applied = null
-        // 7 is the last breaker-off FF attempt (4 base + 4 extra, zero-based).
-        consensus._resolveForceFinalize(1, 0, 7)
-        assert.ok(applied, 'the majority must be applied instead of halting')
-        assert.strictEqual(applied.winner.block.hash, 'a')
+        consensus.ffProposals = sideA
+        consensus._resolveForceFinalize(1, 0, 3)
+        assert.strictEqual(applied, null, '3/5 must not finalize with the breaker off')
+
+        applied = null
+        consensus.ffProposals = sideB
+        consensus._resolveForceFinalize(1, 0, 3)
+        assert.strictEqual(applied, null, 'the re-voted side must not finalize either')
+
+        assert.deepStrictEqual(events.list({ type: 'force-finalize-majority' }), [],
+            'no sub-quorum finality event may be emitted')
     } finally {
         if (savedEnv === undefined) delete process.env.HALT_BREAKER
         else process.env.HALT_BREAKER = savedEnv
@@ -251,8 +285,9 @@ test('FF majority fallback applies signed votes when HALT_BREAKER=0', () => {
         config.forceFinalizeFallback = savedFallback
         consensus._getQuorumThreshold = savedThreshold
         consensus.runHaltBreaker = savedRun
-        consensus.activeLeaders = () => testEligible
-        consensus.eligibleLeaders = () => testEligible
+        consensus.getActiveLeaderKey = savedLeaderKey
+        consensus.activeLeaders = savedActive
+        consensus.eligibleLeaders = savedEligible
         config.haltBreaker = true
     }
 })

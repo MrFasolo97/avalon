@@ -543,10 +543,13 @@ restarts the missing node.
 
 This changes *when* a node accepts a block, **never** *which* block is valid, and it never
 touches keys, balances, `node_appr` or the rotation — so it is compatible with R1, while
-being honest that it is a local liveness policy, not a consensus rule. **Approved** (§10.7):
+being honest that it is a local recovery policy, not a consensus rule. **Approved** (§10.7):
 enabled at `H_S`, after the testnet drill G11 has passed. Because it is local policy it also
 has an environment off-switch (`HALT_BREAKER=0`), so it can be suspended during an incident
-without a release.
+without a release. The switch gates **only** this recovery round: it never lowers the
+force-finalize quorum (still 2/3, e.g. 4/5), never changes candidate ranking or selection,
+and never enables a sub-quorum fallback. It must be set uniformly on every node or left
+unset everywhere; mixed nodes would take different recovery paths at the same height.
 
 ### 6.4 Effect 2 — rotation replacement by lower-vote leaders (R4, Layer H)
 
@@ -591,7 +594,7 @@ standbyPool(h) = the next R non-jailed accounts    // promotion queue
 | Standby promotion forks old nodes | Lemma 2 | height-gated, universal upgrade (§8.2) |
 | Set changes mid-epoch | schedule is only regenerated at epoch boundaries; jail state evaluated once per epoch for the *set*, but the quorum uses the live `lastTurn` eligibility | documented; epoch schedule persisted (§4.3) |
 | Quorum reduced to `q = 3` | a fork needs 3 signatures of 3 remaining ⇒ **all** remaining signers dishonest; `2q > E + b` in every reachable state (§6.3) | `quorumMin: 4` switch + alert when `E < 4` |
-| `haltBreaker` finalises a block another node would not | it only fires on the synchronised candidate set with a single monotone vote, and requires unanimity of the remaining eligible set (§6.3.1); it can be disabled | enabled after drill G11; env off-switch `HALT_BREAKER=0` |
+| `haltBreaker` finalises a block another node would not | it only fires on the synchronised candidate set with a single monotone vote, and requires unanimity of the remaining eligible set (§6.3.1); disabling it never lowers the 2/3 FF quorum or adds a sub-quorum fallback | enabled after drill G11; env off-switch `HALT_BREAKER=0`, uniform across the fleet or unset |
 | Ping-pong between a returning leader and its standby | one stutter per un-jail cycle | exponential re-jail backoff |
 | A fast standby repeatedly pre-empts a slow scheduled leader | producer grace (+500 ms) + NTP requirement + canonical order | §6.6, runbook check |
 | Whole rotation jailed | `standbyPool` tail in the ladder | §6.4 |
@@ -765,7 +768,7 @@ used for `forceFinalize`/`consensusSigVersion`).
 | G9 | one **old** node during S1 / during H1 | S1: follows the chain normally; H1: stalls, resyncs automatically, never forks |
 | G10 | all 5 leaders down | chain halts deterministically (no fork), recovers when ≥ 3 return |
 | G11 | 2 leaders killed in the *same* round (`docker kill` both) | freeze is detected after 21 s; recovery round converges on one candidate, finalised with the unanimity of the remaining 3; **no fork**, chain resumes without operator action |
-| G12 | 2 leaders killed, `HALT_BREAKER=0` (off-switch) | deterministic halt + alert (no fork); restarting one node resumes the chain — this is the conservative fallback behaviour with the breaker disabled |
+| G12 | 3 leaders killed, `HALT_BREAKER=0` (uniform off-switch) | deterministic halt + alert (no fork, no sub-quorum fallback); restarting the leaders resumes the chain once the normal 2/3 FF quorum (4/5) is available again |
 
 **Chaos / soak:** replay 100 000 blocks with a random 0–3 leaders offline, random clock
 skew, random restarts; assert identical `/debug/statehash` on all nodes at every checkpoint;
@@ -944,7 +947,7 @@ in `config.history`, or the environment off-switch where noted).
 | 10.4 | `leaderStandbys` (`R`) | **5** | covers a mass failure of the whole top-`L`; standbys never produce or vote unless promoted, so the steady-state cost is only a longer ladder tail (max takeover 30 s) | yes, new height entry |
 | 10.5 | `skipStrict` (Layer H) | **strict** at `H_strict` | makes `skips[]` consensus-relevant, so a schedule divergence is rejected immediately instead of producing silent gaps; gated by §8.2 (5/5 leaders + all public validators) | no, after the height (rollback = DB restore) |
 | 10.6 | Activation heights | **`H_S = 13 325 000`**, **`H_strict = H_standby = 13 400 000`** | ≈ 5 h and ≈ 3 days after the resume block 13 320 067; the rotation change applies at `ceil(H/5)·5`. Confirm the numbers with the 5 leader operators before the release ships | no, after the height |
-| 10.7 | `haltBreaker` | **on** at `H_S`, `haltBreakerQuorum = remaining` (never below 3) | recovers a same-round double death automatically in 21 s; fork-safe because it needs unanimity of the survivors on a synchronised candidate set. **Gate: testnet drill G11 must pass first.** Local policy ⇒ off-switch `HALT_BREAKER=0` | yes, environment switch |
+| 10.7 | `haltBreaker` | **on** at `H_S`, `haltBreakerQuorum = remaining` (never below 3) | recovers a same-round double death automatically in 21 s; fork-safe because it needs unanimity of the survivors on a synchronised candidate set. **Gate: testnet drill G11 must pass first.** Local recovery policy ⇒ off-switch `HALT_BREAKER=0`, uniform across the fleet or unset; it never changes the 2/3 FF quorum or enables a sub-quorum fallback | yes, environment switch |
 
 **Consequences for the release plan**
 
@@ -1050,7 +1053,7 @@ function validateSkips(block, p) {
 | `skipGraceMs` | 500 | ms | producer only | `H_S` |
 | `N` (`jailMissThreshold`) | 30 | turns | yes (derived state) | `H_S` |
 | `quorumEligibility` | `lastTurn` | mode | local policy | `H_S` |
-| `haltBreaker` | true | bool | local policy | `H_S` (env `HALT_BREAKER=0` to disable) |
+| `haltBreaker` | true | bool | local recovery policy (uniform env `HALT_BREAKER=0` to disable; never lowers quorum) | `H_S` |
 | `haltBreakerMs` | 21 000 | ms | local policy | `H_S` |
 | `J` (`jailBlocks`) | 200 | blocks | yes | `H_S` |
 | `leaderStandbys` | 5 | accounts | yes | `H_standby` |

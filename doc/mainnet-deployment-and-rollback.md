@@ -1,7 +1,7 @@
 # Avalon Mainnet — Deployment (Layer S/H) and Rollback Runbook
 
 **Type:** operational runbook
-**Target release:** the certified **Layer S/H** tag **`v2.1.1`** — the merge of the
+**Target release:** the certified **Layer S/H** tag **`v2.4.0`** — the merge of the
 `feat/auto-force-finalize` release fixes into `feat/view-change` (S and H ship together in
 this cutover). **Freeze the tag before publishing**: `package.json.version` must match it
 exactly, because the G-1 census reads `/version` and `NODE_STATUS`.
@@ -47,7 +47,7 @@ Three non-negotiables:
 | Absence accounting | streaks, **soft jail** (no slashing), `leaderHealth.js` | S — `leaderHealth.js` | derived state |
 | Rotation replacement | top-`L` minus jailed + **standby promotion** | H — `chain.js` `activeLeaderSet`/`standbyLeaderSet` | **yes — hard fork** |
 | Determinism fixes | canonical leader order (F6), epoch-schedule persistence (F7), one-proposer-per-round, halt stagger | S — `chain.js` `generateLeaders`/`minerWorker` | schedule-affecting |
-| Halt recovery | deterministic force-finalize rank + `FF_FETCH`/`FF_BLOCK`, monotone votes, `haltBreaker` recovery round | S — `consensus.js`, `p2p.js` | local policy (env `HALT_BREAKER=0` off-switch) |
+| Halt recovery | deterministic force-finalize rank + `FF_FETCH`/`FF_BLOCK`, monotone votes, `haltBreaker` recovery round | S — `consensus.js`, `p2p.js` | local recovery policy only (env `HALT_BREAKER=0`; never changes quorum/candidate selection; must be uniform or unset) |
 | Observability | `/consensus`, `/debug/statehash`, `/metrics`, `/events`, additive `/schedule` `/leader` `/allminers` `/block`; `scripts/avalon-watch.js` | S — `src/http/*` | none |
 | Vote ledger (shadow) | `QC_SHADOW` observer; `h` + `justify` on the wire | S0′ — `consensus.js`, `voteState.js` | none while shadow |
 
@@ -112,14 +112,14 @@ entries (values already in the tree — do **not** edit without re-review):
 ```bash
 # 1. Freeze the reviewed tip as an immutable tag (do NOT reuse an existing tag)
 git checkout <reviewed-commit>
-git tag -a v2.1.1 -m "Layer S/H consensus release (H_S=13325000, H_strict=13400000)"
-git push origin v2.1.1
+git tag -a v2.4.0 -m "Layer S/H consensus release (H_S=13325000, H_strict=13400000)"
+git push origin v2.4.0
 
 # 1b. The release MUST carry its own version: the census reads /version and
 #     NODE_STATUS (src/p2p.js → package.json), so package.json.version must match
 #     the tag. A hardcoded/stale version made two releases indistinguishable.
 node -e 'const v=require("./package.json").version; console.log("package.json version:",v)'
-# expected: the tag without the leading v (e.g. 2.1.1)
+# expected: the tag without the leading v (e.g. 2.4.0)
 
 # 2. Confirm the heights are still in the future and the economy fork is absent
 node -e 'global.logr=new Proxy({},{get:()=>()=>{}});global.cache={state:{}};
@@ -191,7 +191,7 @@ mkdir -p state                                          # vote_state.json + sche
 # --- Cutover (window, all operators, chat open) ---
 # 1. Stop every node (no node may remain on the old code for the resume)
 # 2. Checkout the frozen tag, install, verify
-git fetch --all --tags && git checkout v2.1.1
+git fetch --all --tags && git checkout v2.4.0
 npm ci
 git describe --tags              # must equal the coordinator's tag
 npm test                         # green
@@ -212,12 +212,15 @@ Do **not** truncate anything as part of this upgrade: the halt is the cutover, n
 
 In addition to the v2.0.3 set (`CORS_ORIGIN`, `HTTP_HOST`, `TRUST_PROXY`, `ADMIN_TOKEN`,
 `LOG_ADMIN_TOKEN` — see the migration runbook §S3), the Layer S/H release adds these. Only
-`HALT_BREAKER` changes node behaviour; the rest are paths/opt-ins. (The S1′ gates
-`singleVote`/`qcEnforce` are **chain config**, not env — see the row below.)
+`HALT_BREAKER` changes node behaviour **only** by gating the time-triggered recovery
+round; it never changes the force-finalize quorum, candidate ranking or finality rule.
+It must therefore be identical on every node (or unset on every node). The rest are
+paths/opt-ins. (The S1′ gates `singleVote`/`qcEnforce` are **chain config**, not env —
+see the row below.)
 
 | Variable | Default | Ship value | Meaning |
 |---|---|---|---|
-| `HALT_BREAKER` | on (when `config.haltBreaker`) | leave unset | `0` disables the recovery round per node (liveness only; see §9) |
+| `HALT_BREAKER` | on (when `config.haltBreaker`) | leave unset on every node | `0` disables **only** the 21 s halt-breaker recovery round on that node. It does **not** lower the 2/3 FF quorum (4/5), change candidate selection, or enable any sub-quorum fallback. Never set it on a subset of the fleet: mixed nodes take different recovery paths at the same height. If an incident requires suppression, set `0` on **all** nodes before the window; otherwise leave unset. See §9. |
 | `CONSENSUS_SINGLE_VOTE` | **off** | **deprecated — do not set** | S1′ single-vote is **chain config** (`config.singleVote`), **not** an env var: a per-node switch would let one node refuse its own votes and diverge. It is now **ON by default** (`true` in `config.history[0]`) — verify `/consensus` reports `singleVote: true` on every node. Same rule for `QC_ENFORCE` → `config.qcEnforce` (still off). |
 | `QC_SHADOW` | off | `1` recommended | enables the read-only vote-ledger observer (logs `QC-*`, refuses nothing) |
 | `VOTE_STATE_PATH` | `./state/vote_state.json` | leave default | crash-safe vote record (local file, never chain data) |
@@ -227,6 +230,13 @@ In addition to the v2.0.3 set (`CORS_ORIGIN`, `HTTP_HOST`, `TRUST_PROXY`, `ADMIN
 | `STATE_SNAPSHOT_INTERVAL` | `10000` | leave default | block interval for the derived-state snapshots used to restore on rollback; `0` disables new snapshots (rollback then fails closed) |
 | `STATE_SNAPSHOT_KEEP` | `3` | leave default | number of recent state snapshots retained |
 | `LEADER_STATS` | off | `1` optional | per-leader produced/missed/jail counters |
+
+`HALT_BREAKER` is an operational switch for the recovery round, **not** a consensus rule.
+Force-finalize always requires the normal 2/3 FF quorum (4 of 5 eligible leaders); there is
+no simple-majority or sub-quorum fallback when the breaker is disabled. With `HALT_BREAKER=0`
+an exhausted backoff without quorum leaves the chain halted and retries until 4/5 signed
+votes are available again — that is the G12 behaviour. Use the switch uniformly on every node
+or not at all; on mainnet leave it unset.
 
 `AUTO_ROLLBACK=1` is recommended **only on non-leader/sync nodes**. Snapshots are now copied
 server-side with MongoDB `$out` (driver 4.17.2 / server 6.x; a bounded temp+rename fallback
@@ -252,7 +262,7 @@ if automatic rollback is enabled together with leader signing keys.
 
 ```bash
 curl -s localhost:3001/count                     # head ADVANCING past 13,320,067
-curl -s localhost:3001/version                   # {"version":"2.1.1"} — IDENTICAL on every node
+curl -s localhost:3001/version                   # {"version":"2.4.0"} — IDENTICAL on every node
 curl -s localhost:3001/block/$((H+1)) | grep -o '"phash":"[^"]*"'   # = hash of H
 curl -s localhost:3001/schedule | jq             # epoch/set/standbys/jailed present
 curl -s localhost:3001/consensus | jq            # eligible, quorum, jail[], lastSkips[]
@@ -284,8 +294,11 @@ chain stalls:
    on every node. Do **not** restart divergent nodes individually.
 2. **Halt breaker**: if the freeze is a same-round double death, the breaker runs a recovery
    round after `haltBreakerMs` (21 s) and finalises with the unanimity of the remaining eligible
-   set — no operator action. If you need to suppress it, set `HALT_BREAKER=0` on all nodes
-   (the conservative G12 behaviour: deterministic halt, restarting one node resumes).
+   set — no operator action. If you need to suppress it, set `HALT_BREAKER=0` on **all** nodes
+   before the window, never on a subset. With the breaker off there is no sub-quorum fallback:
+   the chain stays halted until the normal 2/3 FF quorum is available again. In G12 the
+   deterministic halt is followed by a clean resume once the missing leaders return and the
+   signed votes reach 4/5 again.
 3. **Soft jail**: a leader jailed by 30 consecutive on-chain misses is only *demoted*; it is
    reinstated automatically after `jailBlocks` (200) or immediately via a heartbeat (no fee,
    existing tx type 18):
@@ -326,7 +339,7 @@ the standby heights — must be settled before the artifact is published (§4/§
 - [ ] P2P port reachable from the internet; HTTP port per policy.
 - [ ] `git checkout <tag>` + `npm ci`; `git describe --tags` matches the coordinator's.
 - [ ] `state/` directory exists and is writable (vote_state.json + schedule.json).
-- [ ] `HALT_BREAKER` unset, `QC_SHADOW=1`; no S1′ env set. `GET /consensus` shows `singleVote: true`, `qcEnforce: false` on every node.
+- [ ] `HALT_BREAKER` unset on every node (or uniformly `0` only for a coordinated breaker-off drill/incident), `QC_SHADOW=1`; no S1′ env set. `GET /consensus` shows `singleVote: true`, `qcEnforce: false` and the same `haltBreaker` flag on every node.
 - [ ] Backups taken: `blocks.bson` + index, Mongo dump, `.env`, previous commit.
 
 **Launch day — checkpoints**

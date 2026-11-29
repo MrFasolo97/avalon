@@ -8,7 +8,7 @@ module.exports = {
          * @apiName version
          * @apiGroup Blockchain
          *
-         * @apiSuccess {String} version The avalon package version (e.g. "2.3.0")
+         * @apiSuccess {String} version The avalon package version (e.g. "2.4.0")
          * @apiSuccess {String} commit  Short git commit hash of the build
          */
         app.get('/version', (req, res) => {

@@ -970,8 +970,20 @@ let p2p = {
                     // tail up to `ancestor` into leaderHealth.leaders, so the
                     // checkpoint must advance to that height before the swap.
                     const cpHeight = Number.isInteger(builtTo) ? builtTo : ancestor
-                    leaderHealth.persistCheckpoint(cpHeight).catch(() => {})
+                    // R13: bind the advanced checkpoint to the canonical block's
+                    // LOCAL hash, never to memory state from the orphaned tail.
+                    const persistCheckpointAtAncestor = () => new Promise((resolve) => {
+                        chain.readBlockHashAt(cpHeight, (e, hash) => {
+                            if (e || !hash)
+                                logr.warn('jail checkpoint not advanced at #' + cpHeight
+                                    + ': local block hash unavailable')
+                            else
+                                leaderHealth.persistCheckpoint(cpHeight, hash).catch(() => {})
+                            resolve()
+                        })
+                    })
                     Promise.all([
+                        persistCheckpointAtAncestor(),
                         cache.warmup ? cache.warmup('accounts', parseInt(process.env.WARMUP_ACCOUNTS)) : null,
                         cache.warmup ? cache.warmup('contents', parseInt(process.env.WARMUP_CONTENTS)) : null,
                         cache.warmupLeaders ? cache.warmupLeaders() : null
@@ -985,15 +997,26 @@ let p2p = {
                 leaderHealth.loadCheckpoint().then(cp => {
                     const cpHeight = cp && Number.isInteger(cp.lastProcessedHeight)
                         ? cp.lastProcessedHeight : null
-                    if (cpHeight === null || cpHeight > ancestor)
-                        leaderHealth.leaders = {}
-                    else
-                        leaderHealth.restore(cp)
-                    if (from > 0 && blocks.isOpen && blocks.fd && blocks.fillInMemoryBlocks)
-                        try { blocks.fillInMemoryBlocks(from) } catch (e) { return rj(e) }
-                    if (from > 0 && !blocks.isOpen && mongo.fillInMemoryBlocks)
-                        mongo.fillInMemoryBlocks(invoke, from)
-                    else invoke()
+                    const applyCheckpoint = (localHash) => {
+                        if (cpHeight === null || cpHeight > ancestor) {
+                            logr.warn('jail checkpoint discarded during rollback: height '
+                                + cpHeight + ' is missing or above ancestor ' + ancestor)
+                            leaderHealth.leaders = {}
+                        } else
+                            // R13: restore() verifies the hash against the
+                            // canonical local block and logs/empties on failure.
+                            leaderHealth.restore(cp, localHash)
+                        if (from > 0 && blocks.isOpen && blocks.fd && blocks.fillInMemoryBlocks)
+                            try { blocks.fillInMemoryBlocks(from) } catch (e) { return rj(e) }
+                        if (from > 0 && !blocks.isOpen && mongo.fillInMemoryBlocks)
+                            mongo.fillInMemoryBlocks(invoke, from)
+                        else invoke()
+                    }
+                    if (cpHeight === null || cpHeight > ancestor) return applyCheckpoint(null)
+                    chain.readBlockHashAt(cpHeight, (e, localHash) => {
+                        if (e) return rj(e)
+                        applyCheckpoint(localHash)
+                    })
                 }).catch(rj)
             }),
             finalizeState: async () => {

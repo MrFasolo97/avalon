@@ -580,14 +580,15 @@ let chain = {
         chain.recentBlocks.push(block)
         chain.minerWorker(block)
         chain.output(block)
-        // R5: persist the folded jail state at this EXPLICIT height. The
-        // in-memory head has just advanced, but using chain.getLatestBlock()
-        // here would still be correct; the explicit id keeps the checkpoint
-        // tied to the state that was just flushed even if the head window is
-        // trimmed concurrently. Best-effort: a failed write only costs a longer
-        // replay tail on the next restart. Awaited before snapshotting so a
-        // snapshot at this height captures the matching checkpoint.
-        await leaderHealth.persistCheckpoint(block._id).catch(() => {})
+        // R5/R13: persist the folded jail state at this EXPLICIT height and with
+        // this exact block hash. The in-memory head has just advanced, but using
+        // chain.getLatestBlock() here would still be correct; the explicit pair
+        // keeps the checkpoint tied to the state that was just flushed even if
+        // the head window is trimmed concurrently. Best-effort: a failed write
+        // only costs a longer replay tail on the next restart. Awaited before
+        // snapshotting so a snapshot at this height captures the matching
+        // checkpoint (including its hash).
+        await leaderHealth.persistCheckpoint(block._id, block.hash).catch(() => {})
         // Bounded snapshot for proof-gated reorgs: a rollback restores this state
         // and replays only the short canonical prefix instead of all of history.
         // Awaited so snapshot creation is serialized with block application and
@@ -1462,39 +1463,84 @@ let chain = {
     // path can call it directly). R5: fold from `cp.lastProcessedHeight + 1`
     // instead of the whole jail history when a usable checkpoint is supplied.
     // Fall back to the full fold from the activation height when the checkpoint
-    // is absent or ahead of the head (a stale checkpoint from a rolled-back
-    // tail must never skip blocks).
+    // is absent, ahead of the head, hashless (legacy), or its hash does not match
+    // the local block at that height (a checkpoint from an abandoned branch must
+    // never seed this chain's jail state — R13).
+    // R13: hash of the LOCAL canonical block at `height`. A checkpoint is only
+    // trusted when it matches this value. In Mongo mode a rollback temporarily
+    // swaps the global `db`, so blocks must be read from the original database.
+    readBlockHashAt: (height, cb) => {
+        if (!Number.isInteger(height)) return cb(null, null)
+        if (blocks.isOpen) {
+            let b
+            try { b = blocks.read(height) } catch (e) { return cb(e) }
+            return cb(null, b && typeof b.hash === 'string' && b.hash ? b.hash : null)
+        }
+        const mongo = require('./mongo')
+        const blocksDb = mongo.originalDb ? mongo.originalDb() : db
+        if (!blocksDb) return cb(null, null)
+        blocksDb.collection('blocks').findOne({ _id: height }, (e, b) => {
+            if (e) return cb(e)
+            cb(null, b && typeof b.hash === 'string' && b.hash ? b.hash : null)
+        })
+    },
     rebuildLeaderHealth: (cb, cp) => {
-        const head = chain.getLatestBlock()._id
+        const headBlock = chain.getLatestBlock()
+        const head = headBlock._id
         const activation = Math.max(leaderHealth.jailActivationHeight(), 1)
         const cpHeight = cp && Number.isInteger(cp.lastProcessedHeight)
             ? cp.lastProcessedHeight : null
-        const usable = cpHeight !== null && cpHeight >= activation - 1 && cpHeight <= head
-        if (usable) leaderHealth.restore(cp)
-        else leaderHealth.leaders = {}
-        const from = usable ? cpHeight + 1 : activation
-        if (head < from) return cb(null, 0)
-        const fold = (bs) => {
-            for (let i = 0; i < bs.length; i++)
-                leaderHealth.processBlock(bs[i], null)
-            // Persist at the actual head: after a full fallback this writes the
-            // checkpoint that makes the next boot incremental; after an
-            // incremental replay it advances the checkpoint height. Best-effort.
-            leaderHealth.persistCheckpoint(head).catch(() => {})
-            cb(null, bs.length)
-        }
-        if (blocks.isOpen) {
-            let range
-            try {
-                range = blocks.readRange(from, head) || []
-            } catch (e) {
-                return cb(e)
+        const cpHash = cp && typeof cp.lastProcessedHash === 'string' && cp.lastProcessedHash
+            ? cp.lastProcessedHash : null
+        const finish = (localHash) => {
+            let restored = null
+            if (cpHeight === null) {
+                leaderHealth.leaders = {}
+                logr.warn('jail checkpoint discarded: missing or invalid height — rebuilding from local block history')
+            } else if (cpHeight < activation - 1 || cpHeight > head) {
+                leaderHealth.leaders = {}
+                logr.warn('jail checkpoint #' + cpHeight + ' discarded: height outside ['
+                    + (activation - 1) + ', ' + head + '] — rebuilding from local block history')
+            } else
+                // restore() validates the hash, the local block's existence, the
+                // exact equality, and the leader state; it logs and empties the
+                // fold on any failure. A hashless legacy checkpoint stops here.
+                restored = leaderHealth.restore(cp, localHash)
+            const from = restored !== null ? restored + 1 : activation
+            if (head < from) return cb(null, 0)
+            const fold = (bs) => {
+                for (let i = 0; i < bs.length; i++)
+                    leaderHealth.processBlock(bs[i], null)
+                // R13: the new checkpoint MUST name the local head block. Never
+                // persist an unverified hash, and never create a legacy doc.
+                const headHash = headBlock && typeof headBlock.hash === 'string' && headBlock.hash
+                    ? headBlock.hash : null
+                if (headHash)
+                    leaderHealth.persistCheckpoint(head, headHash).catch(() => {})
+                else
+                    logr.warn('jail checkpoint not advanced at head ' + head + ': local block hash unavailable')
+                cb(null, bs.length)
             }
-            return fold(range)
+            if (blocks.isOpen) {
+                let range
+                try {
+                    range = blocks.readRange(from, head) || []
+                } catch (e) {
+                    return cb(e)
+                }
+                return fold(range)
+            }
+            db.collection('blocks').find({_id: { $gte: from, $lte: head }}).sort({_id: 1}).toArray((e, bs) => {
+                if (e) return cb(e)
+                fold(bs || [])
+            })
         }
-        db.collection('blocks').find({_id: { $gte: from, $lte: head }}).sort({_id: 1}).toArray((e, bs) => {
+        // No local block lookup is needed when the checkpoint is already unusable.
+        if (cpHeight === null || cpHeight < activation - 1 || cpHeight > head || !cpHash)
+            return finish(null)
+        chain.readBlockHashAt(cpHeight, (e, localHash) => {
             if (e) return cb(e)
-            fold(bs || [])
+            finish(localHash)
         })
     },
     // Load one batch for a state replay. `endHeight` is INCLUSIVE: blocks above

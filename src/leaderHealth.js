@@ -253,8 +253,9 @@ const leaderHealth = {
     // == R5: persisted jail checkpoint ==
     // Jail/absence/backoff are DERIVED state, but re-folding every block since
     // 13,325,000 on every restart is O(history) and grows without bound. We keep
-    // a single Mongo document with the fully folded state plus the height it
-    // represents. Startup then folds only `lastProcessedHeight + 1 .. head`.
+    // a single Mongo document with the fully folded state plus the height AND
+    // hash of the block it represents. Startup then folds only
+    // `lastProcessedHeight + 1 .. head`, but only after verifying that hash.
     //
     // The checkpoint lives in its own collection which is part of state
     // snapshots (R8/R9): a rollback restores the checkpoint at/below the common
@@ -266,30 +267,62 @@ const leaderHealth = {
 
     // Deep-copy helpers so callers/tests cannot mutate the live fold by holding
     // a reference to the persisted object.
-    serialize: (height) => ({
+    //
+    // R13: a height alone is not enough. After an operator rollback followed by a
+    // sync to a different branch, a checkpoint from the abandoned branch can name
+    // the SAME height with a DIFFERENT block. The hash binds the folded state to
+    // one exact chain, so a foreign checkpoint can never seed the jail fold.
+    serialize: (height, hash) => ({
         _id: leaderHealth.checkpointId,
         lastProcessedHeight: height,
+        lastProcessedHash: hash,
         leaders: JSON.parse(JSON.stringify(leaderHealth.leaders))
     }),
-    restore: (doc) => {
-        leaderHealth.leaders = (doc && doc.leaders)
-            ? JSON.parse(JSON.stringify(doc.leaders)) : {}
-        return doc && Number.isInteger(doc.lastProcessedHeight) ? doc.lastProcessedHeight : null
+
+    // Every checkpoint loader MUST go through here. Restore only when the
+    // document carries a valid hash and it matches the hash of the LOCAL block
+    // at that height. Anything else is discarded with an explicit warning and
+    // leaves an empty fold so the caller rebuilds from local block history.
+    restore: (doc, localBlockHash) => {
+        const height = doc && Number.isInteger(doc.lastProcessedHeight)
+            ? doc.lastProcessedHeight : null
+        const hash = doc && typeof doc.lastProcessedHash === 'string' && doc.lastProcessedHash
+            ? doc.lastProcessedHash : null
+        const discard = (reason) => {
+            logr.warn('jail checkpoint discarded: ' + reason + ' — rebuilding from local block history')
+            leaderHealth.leaders = {}
+            return null
+        }
+        if (height === null) return discard('missing or invalid height')
+        if (!hash) return discard('legacy checkpoint #' + height + ' has no block hash')
+        if (!localBlockHash) return discard('block #' + height + ' is missing from the local chain')
+        if (localBlockHash !== hash)
+            return discard('block #' + height + ' hash mismatch (checkpoint ' + hash
+                + ', local ' + localBlockHash + ')')
+        if (!doc.leaders || typeof doc.leaders !== 'object' || Array.isArray(doc.leaders))
+            return discard('checkpoint #' + height + ' has no leader state')
+        leaderHealth.leaders = JSON.parse(JSON.stringify(doc.leaders))
+        return height
     },
 
-    // Persist the checkpoint. Uses the explicit `height` argument rather than
-    // chain.getLatestBlock() (the in-memory head is advanced only after the
-    // matching state flush). Best-effort: a checkpoint write failure must never
-    // fail block application — a restart simply replays a longer tail.
-    persistCheckpoint: (height, database) => {
+    // Persist the checkpoint for the block at `height`, using its LOCAL hash.
+    // Uses the explicit arguments instead of chain.getLatestBlock(): the
+    // in-memory head may still be behind/at a different branch while a replay or
+    // rollback is in flight. Best-effort: a write failure must never fail block
+    // application — a restart simply replays a longer tail. Refuses to write a
+    // hashless checkpoint rather than creating a future legacy document.
+    persistCheckpoint: (height, hash, database) => {
         const dbRef = database || (typeof db !== 'undefined' ? db : null)
-        if (!dbRef || !Number.isInteger(height)) return Promise.resolve(false)
+        if (!dbRef || !Number.isInteger(height) || typeof hash !== 'string' || !hash) {
+            logr.warn('jail checkpoint not written: height and local block hash are both required')
+            return Promise.resolve(false)
+        }
         try {
             const col = dbRef.collection(leaderHealth.checkpointCollection)
             if (!col) return Promise.resolve(false)
             return Promise.resolve(col.replaceOne(
                 { _id: leaderHealth.checkpointId },
-                leaderHealth.serialize(height),
+                leaderHealth.serialize(height, hash),
                 { upsert: true }
             )).then(() => true).catch(() => false)
         } catch (e) {

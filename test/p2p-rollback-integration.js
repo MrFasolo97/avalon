@@ -51,6 +51,12 @@ global.chain = {
     getLatestBlock: () => ({ _id: localHead, hash: 'local-head', phash: 'local-parent' }),
     // Real signature: (startHeight, inclusiveEndHeight, cb).
     rebuildState: (from, end, cb) => { calls.push('rebuild:' + from + '/' + end); cb(null, end) },
+    // R13: checkpoint verification reads the local canonical block's hash.
+    // Mirrors the real chain.readBlockHashAt() backed by the BSON block store.
+    readBlockHashAt: (h, cb) => {
+        const b = blocks.read(h)
+        cb(null, b && b.hash ? b.hash : null)
+    },
     validateAndAddBlock: () => {}
 }
 for (let h = 0; h <= localHead; h++)

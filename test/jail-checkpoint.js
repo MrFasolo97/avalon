@@ -22,6 +22,9 @@ function test(name, fn) {
 }
 
 global.logr = { info(){}, warn(){}, debug(){}, error(){}, trace(){}, cons(){}, fatal(){} }
+const warnings = []
+const baseWarn = global.logr.warn
+global.logr.warn = (msg) => { warnings.push(String(msg)); baseWarn(msg) }
 require.cache[require.resolve('../src/logger')] = { exports: global.logr }
 
 const H_JAIL = 100
@@ -108,21 +111,77 @@ test('checkpoint collection is part of derived state snapshots', () => {
         await global.db.collection('jailCheckpoint').deleteMany({})
         const atCp = fold(H_JAIL - 5, CP)
         assert.ok(atCp.b && atCp.b.jail && atCp.b.jail.active, 'leader b must be jailed at checkpoint height')
-        const ok = await leaderHealth.persistCheckpoint(CP)
+        const ok = await leaderHealth.persistCheckpoint(CP, 'h' + CP)
         assert.strictEqual(ok, true)
         const doc = await leaderHealth.loadCheckpoint()
         assert.strictEqual(doc.lastProcessedHeight, CP)
+        assert.strictEqual(doc.lastProcessedHash, 'h' + CP, 'checkpoint must bind the block hash')
         assert.deepStrictEqual(doc.leaders, atCp)
     })
 
-    await test('restart folds only checkpoint+1..head and matches the full fold', async () => {
+    await test('valid checkpoint (height + matching hash) is reused for the tail fold', async () => {
         const cp = await leaderHealth.loadCheckpoint()
         rangeCalls.length = 0
+        warnings.length = 0
         setHead(HEAD)
         await rebuild(cp)
         assert.deepStrictEqual(rangeCalls, [[CP + 1, HEAD]],
             'restart must not rescan history below the checkpoint')
         assert.deepStrictEqual(snap(HEAD), snapFrom(full, HEAD))
+        assert.deepStrictEqual(warnings, [], 'a valid checkpoint must not be discarded')
+    })
+
+    await test('checkpoint from another branch (same height, different hash) is discarded', async () => {
+        fold(H_JAIL - 5, CP)
+        await leaderHealth.persistCheckpoint(CP, 'abandoned-branch-hash')
+        const cp = await leaderHealth.loadCheckpoint()
+        rangeCalls.length = 0
+        warnings.length = 0
+        setHead(HEAD)
+        await rebuild(cp)
+        assert.deepStrictEqual(rangeCalls, [[H_JAIL, HEAD]],
+            'a foreign checkpoint must trigger a full rebuild')
+        assert.deepStrictEqual(snap(HEAD), snapFrom(full, HEAD))
+        assert.ok(warnings.some(w => w.indexOf('hash mismatch') !== -1),
+            'the hash mismatch must be logged explicitly: ' + JSON.stringify(warnings))
+    })
+
+    await test('legacy checkpoint without a block hash is discarded', async () => {
+        fold(H_JAIL - 5, CP)
+        await global.db.collection('jailCheckpoint').replaceOne({ _id: 0 }, {
+            _id: 0, lastProcessedHeight: CP, leaders: JSON.parse(JSON.stringify(leaderHealth.leaders))
+        }, { upsert: true })
+        const cp = await leaderHealth.loadCheckpoint()
+        rangeCalls.length = 0
+        warnings.length = 0
+        setHead(HEAD)
+        await rebuild(cp)
+        assert.deepStrictEqual(rangeCalls, [[H_JAIL, HEAD]],
+            'a hashless checkpoint must trigger a full rebuild')
+        assert.deepStrictEqual(snap(HEAD), snapFrom(full, HEAD))
+        assert.ok(warnings.some(w => w.indexOf('no block hash') !== -1),
+            'the legacy checkpoint must be logged explicitly: ' + JSON.stringify(warnings))
+    })
+
+    await test('checkpoint whose local block is missing is discarded', async () => {
+        fold(H_JAIL - 5, CP)
+        await leaderHealth.persistCheckpoint(CP, 'h' + CP)
+        const cp = await leaderHealth.loadCheckpoint()
+        const blocksStub = require('../src/blocks')
+        const realRead = blocksStub.read
+        blocksStub.read = (id) => id === CP ? null : realRead(id)
+        rangeCalls.length = 0
+        warnings.length = 0
+        try {
+            setHead(HEAD)
+            await rebuild(cp)
+        } finally {
+            blocksStub.read = realRead
+        }
+        assert.deepStrictEqual(rangeCalls, [[H_JAIL, HEAD]],
+            'a checkpoint without a matching local block must trigger a full rebuild')
+        assert.ok(warnings.some(w => w.indexOf('missing from the local chain') !== -1),
+            'the missing block must be logged explicitly: ' + JSON.stringify(warnings))
     })
 
     await test('a missing checkpoint falls back to the full activation fold', async () => {
@@ -136,7 +195,7 @@ test('checkpoint collection is part of derived state snapshots', () => {
 
     await test('a checkpoint ahead of the head is never trusted', async () => {
         fold(H_JAIL - 5, CP)
-        await leaderHealth.persistCheckpoint(HEAD + 100)
+        await leaderHealth.persistCheckpoint(HEAD + 100, 'h' + (HEAD + 100))
         rangeCalls.length = 0
         setHead(HEAD)
         await rebuild(await leaderHealth.loadCheckpoint())
@@ -149,7 +208,7 @@ test('checkpoint collection is part of derived state snapshots', () => {
         await global.db.collection('state').updateOne(
             { _id: 0 }, { $set: { headBlock: CP } }, { upsert: true })
         fold(H_JAIL - 5, CP)
-        await leaderHealth.persistCheckpoint(CP)
+        await leaderHealth.persistCheckpoint(CP, 'h' + CP)
         assert.strictEqual(await stateSnapshot.save(CP), true)
         // Simulate rollback: live checkpoint is lost, snapshot restore recovers it.
         await global.db.collection('jailCheckpoint').deleteMany({})
@@ -157,6 +216,8 @@ test('checkpoint collection is part of derived state snapshots', () => {
         assert.strictEqual(restored, CP)
         const cp = await leaderHealth.loadCheckpoint()
         assert.strictEqual(cp.lastProcessedHeight, CP)
+        assert.strictEqual(cp.lastProcessedHash, 'h' + CP,
+            'the block hash must survive the state snapshot save/restore')
         assert.deepStrictEqual(cp.leaders, fold(H_JAIL - 5, CP))
         await global.db.collection('stateSnapshot_' + CP + '_jailCheckpoint').deleteMany({})
         await global.db.collection('stateSnapshots').deleteMany({ _id: CP })

@@ -198,7 +198,8 @@ async function startDaemon() {
             return process.exit(1)
         }
         logr.info('leaderHealth rebuilt from ' + n + ' recent blocks'
-            + (jailCheckpoint ? ' (jail checkpoint #' + jailCheckpoint.lastProcessedHeight + ')' : ' (full jail fold)'))
+            + (jailCheckpoint ? ' (jail checkpoint candidate #' + jailCheckpoint.lastProcessedHeight
+                + ', verified against the local block)' : ' (full jail fold)'))
         startDaemonAfterLeaderHealth()
     }, jailCheckpoint)
 }

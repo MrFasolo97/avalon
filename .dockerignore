@@ -1,0 +1,35 @@
+# Local dependencies (npm ci rebuilds them from package-lock.json)
+node_modules
+npm-debug.log
+
+# Local chain data / databases / generated state
+state/
+dump/
+genesis/
+logs/
+src/logs/
+*.log
+*.sqlite
+*.db
+tmptx.json
+
+# Build output and temporary files
+bin/
+apidoc/
+*.tmp
+*.swp
+.DS_Store
+.idea/
+.commandcode
+opencode.bash
+/start.sh
+
+# Local environment and operator secrets
+.env
+.env.*
+keys-local/
+
+# GIT_COMMIT is supplied by --build-arg (see Dockerfile and
+# docker/scripts/run_avalon_docker_container.sh), so .git is not needed in the
+# build context. Excluding it keeps the image free of local history/branches.
+.git

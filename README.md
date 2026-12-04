@@ -158,10 +158,11 @@ curl -H "Content-type:application/json" --data @tmptx.json http://localhost:3001
 
 ### Admin Authentication
 
-Several privileged endpoints (such as `/mineBlock`, `/recover`, `/debug` and `/logs`) are protected by bearer/query tokens. Avalon checks the following environment variables: `ADMIN_TOKEN`, `LOG_ADMIN_TOKEN`, `MINE_TOKEN`, `DEBUG_TOKEN`, `RECOVER_TOKEN`.
+Several privileged endpoints (such as `/mineBlock`, `/recover`, `/debug` and `/logs`) are protected by tokens. Avalon checks the following environment variables: `ADMIN_TOKEN`, `LOG_ADMIN_TOKEN`, `MINE_TOKEN`, `DEBUG_TOKEN`, `RECOVER_TOKEN`.
 
-* When **no** admin token is configured, these endpoints accept plain requests. This keeps unconfigured development nodes usable without a login popup.
-* When one or more tokens are configured, requests must include the token either as a query parameter (`?token=<TOKEN>`) or as an `Authorization: Bearer <TOKEN>` header. HTML browsers receive a login popup; API clients receive a `401` JSON error.
+* These endpoints **fail closed**: when no token is configured they return `401` (`{"error":"admin token not configured"}`). The same `HTTP_HOST=0.0.0.0` that publishes the public API also publishes them, so an unconfigured node never serves them anonymously.
+* To deliberately allow token-less access on a local/development node, set `ADMIN_ALLOW_ANONYMOUS=1`. Never set it on a public node.
+* When one or more tokens are configured, send the token as an `Authorization: Bearer <TOKEN>` header. A `?token=<TOKEN>` query parameter is still accepted for compatibility, but it leaks into access logs, proxy logs and shell history — prefer the header. HTML browsers receive a login popup; API clients receive a `401` JSON error.
 
 Set the relevant token in `scripts/start.sh` (or your environment) before exposing the API to the public.
 
@@ -170,14 +171,14 @@ Set the relevant token in `scripts/start.sh` (or your environment) before exposi
 #### Mine Block
 Will force the node to try to produce a block even if it's unscheduled. Useful for block #1 and for development.
 
-With no admin token configured:
+With an admin token configured (the default, fail-closed):
 ```
-curl http://localhost:3001/mineBlock
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:3001/mineBlock
 ```
 
-With an admin token configured:
+With `ADMIN_ALLOW_ANONYMOUS=1` on a local node only:
 ```
-curl http://localhost:3001/mineBlock?token=$ADMIN_TOKEN
+curl http://localhost:3001/mineBlock
 ```
 
 #### Add peer

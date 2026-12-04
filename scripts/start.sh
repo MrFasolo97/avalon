@@ -79,8 +79,9 @@ export NODE_OWNER_PRIV=34EpMEDFJwKbxaF7FhhLyEe3AhpM4dwHMLVfs4JyRto5
 # leave it unset on mainnet.
 #export HALT_BREAKER=0
 # NOTE: the S1' gates singleVote / qcEnforce are CHAIN config (config.history), not
-# env — a lone node flipping either would refuse its own votes and diverge. Set them
-# (only) via the testnet config overlay; they stay off on mainnet.
+# env — a lone node flipping either would refuse its own votes and diverge.
+# singleVote is OFF at genesis and switches on at block 14000000 on every node;
+# set them (only) via the testnet config overlay for drills. Do not set them here.
 #export VOTE_STATE_PATH=./state/vote_state.json
 #export SCHEDULE_PERSIST_PATH=./state/schedule.json
 

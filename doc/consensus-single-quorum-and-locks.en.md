@@ -483,7 +483,8 @@ It does not make 5 validators fault-tolerant to 2 failures, because no protocol 
 ## 7. S1′ single-vote / one-candidate-per-round — implementation status (2026-11-04)
 
 Two variants were implemented in `src/consensus.js`, both gated by the **chain
-config** `singleVote` (default **off**) and reported as `singleVote` in
+config** `singleVote` (default **off** until block `14,000,000`, where
+`config.history[14000000]` turns it on) and reported as `singleVote` in
 `/consensus` and `avalon_flag{name="single_vote"}` in `/metrics`. This is a
 consensus-affecting toggle, so it is chain config and **not** a per-node env var:
 a lone node flipping it would refuse its own votes and diverge (same rule as
@@ -538,8 +539,9 @@ a redesign, not a tweak.
 already "one candidate, one proposer".
 
 **Conclusion (superseded).** The gate was initially kept off; the view-change round
-election later closed G10/G11 and `singleVote` is now **ON by default** in
-`config.history[0]`. See `view-change-design.en.md` and `test/single-vote-handover.js`.
+election later closed G10/G11 and `singleVote` is **activated at block `14,000,000`**
+(`config.history[14000000]`; it stays `false` before that height). See
+`view-change-design.en.md` and `test/single-vote-handover.js`.
 The overlay (`docker/testnet/docker-compose.drills-single-vote.yml` → `LAYER_SH_SINGLE_VOTE`)
 is now redundant but harmless.
 The **F6, one-proposer and halt-stagger fixes are safe and always-on** — they make the

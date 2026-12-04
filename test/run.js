@@ -43,6 +43,7 @@ const tests = [
     'divergence-rollback.js',
     'state-snapshot.js',
     'p2p-rollback-integration.js',
+    'recover-retry.js',
     'rollback-rebuild-bson.js',
     'rollback-rebuild-mongo.js',
     'rollback-marker-crash.js',

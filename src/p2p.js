@@ -12,6 +12,10 @@ const keep_alive_interval = 2500
 const max_blocks_buffer = 100
 const max_peers = process.env.MAX_PEERS || 15
 const max_recover_attempts = 25
+// How long a single QUERY_BLOCK may stay unanswered before recovery rewinds to
+// the real head and asks again. Generous enough for a slow/rate-limited peer,
+// short enough that a lost reply does not strand the node behind for good.
+const RECOVER_BLOCK_TIMEOUT = 15000
 // per-socket throttle for the message types that trigger expensive local work
 // (block revalidation, disk reads, consensus rounds)
 const msg_rate_window = 1000
@@ -74,6 +78,9 @@ let p2p = {
     recoveredBlocks: [],
     recovering: false,
     recoverAttempt: 0,
+    // In-flight QUERY_BLOCK: {height, at}. Lets recover() notice a reply that
+    // never arrived instead of silently advancing past a missing block.
+    recoverRequest: null,
     lastDivergenceHeight: null,
     nodeId: null,
     // Highest height for which we hold a candidate block (finalised head or
@@ -438,6 +445,10 @@ let p2p = {
             case MessageType.BLOCK:
                 // a peer sends us a block we requested with QUERY_BLOCK
                 if (!message.d._id || !p2p.recoveringBlocks.includes(message.d._id)) return
+                // The reply for the in-flight request arrived: clear it so the
+                // stall detector above does not rewind a healthy recovery.
+                if (p2p.recoverRequest && p2p.recoverRequest.height === message.d._id)
+                    p2p.recoverRequest = null
                 for (let i = 0; i < p2p.recoveringBlocks.length; i++)
                     if (p2p.recoveringBlocks[i] === message.d._id) {
                         p2p.recoveringBlocks.splice(i, 1)
@@ -470,6 +481,25 @@ let p2p = {
                     p2p.blockSenders[block.hash] = { ws, ts: Date.now() }
 
                 if (p2p.recovering) return
+
+                // Relay the proposal to peers we know are BEHIND this height.
+                // NEW_BLOCK used to be handled locally only, which assumes every
+                // node is directly connected to the producer. In a star topology
+                // (the drill testnet connects each node only to the bootstrap)
+                // the nodes on the other side of the hub never receive the block:
+                // they hold zero candidates, so they never precommit it and the
+                // height stalls with a single proposer — the chain halts at the
+                // first height a non-hub node is scheduled to produce. Relaying
+                // only to peers below `block._id` keeps a mesh from amplifying
+                // (nodes that already have the block are skipped), and
+                // consensus.round() dedupes by hash so a relay loop terminates.
+                for (let s = 0; s < p2p.sockets.length; s++) {
+                    if (p2p.sockets[s] === ws) continue
+                    if (p2p.sockets[s].node_status
+                    && p2p.sockets[s].node_status.head_block >= block._id) continue
+                    p2p.sendJSON(p2p.sockets[s], message)
+                }
+
                 consensus.round(0, block)
                 break
                 
@@ -630,7 +660,30 @@ let p2p = {
             p2p.recovering = chain.getLatestBlock()._id
             events.emit('recover-start', 'info', { head: p2p.recovering })
         }
-        
+
+        // A request that never gets a BLOCK reply must be RETRIED, not skipped.
+        // `recovering` used to advance to `next` the moment the request was
+        // SENT; if the reply was lost (slow/rate-limited socket, peer restarting,
+        // dropped packet) the cursor ran ahead of the head and every later
+        // request asked for a height whose predecessor was still missing. Those
+        // blocks piled up in `recoveredBlocks` and were never applied, so the
+        // node stayed behind forever (observed as miner 2 at 501 while the rest
+        // of the network was at 503). Rewind to the real head and ask again.
+        const head = chain.getLatestBlock()._id
+        if (p2p.recoverRequest && p2p.recoverRequest.height > head
+        && Date.now() - p2p.recoverRequest.at > RECOVER_BLOCK_TIMEOUT) {
+            const stuckAt = p2p.recoverRequest.height
+            p2p.recoverRequest = null
+            for (let i = 0; i < p2p.recoveringBlocks.length; i++)
+                if (p2p.recoveringBlocks[i] === stuckAt) {
+                    p2p.recoveringBlocks.splice(i, 1)
+                    break
+                }
+            logr.warn('Recovery stalled at block #' + stuckAt + ' (head ' + head
+                + '): no reply, retrying from the head')
+            p2p.recovering = head
+        }
+
         let peersAhead = []
         for (let i = 0; i < p2p.sockets.length; i++)
             if (p2p.sockets[i].node_status 
@@ -646,6 +699,7 @@ let p2p = {
                 chain.markCatchUp()
             }
             p2p.recovering = false
+            p2p.recoverRequest = null
             return
         }
 
@@ -656,6 +710,9 @@ let p2p = {
             p2p._recoverTicking = true
             const next = p2p.recovering + 1
             p2p.recovering = next
+            // Track the in-flight height so a lost reply is detected above.
+            if (!p2p.recoverRequest || p2p.recoverRequest.height !== next)
+                p2p.recoverRequest = { height: next, at: Date.now() }
             // Space requests to avoid tripping the per-socket rate limit
             champions.forEach((ch, idx) => {
                 setTimeout(() => {
@@ -673,7 +730,14 @@ let p2p = {
         }
     },
     refresh: (force = false) => {
-        if (p2p.recovering && !force) return
+        // A recovery that is merely slow still owns the catch-up; but one that
+        // has stalled (an in-flight request older than RECOVER_BLOCK_TIMEOUT)
+        // must NOT block this watchdog, otherwise a single lost reply keeps the
+        // node behind forever. recover() itself now rewinds in that case; this
+        // only lets the watchdog kick it again.
+        const recoveryStalled = p2p.recoverRequest
+            && Date.now() - p2p.recoverRequest.at > RECOVER_BLOCK_TIMEOUT
+        if (p2p.recovering && !force && !recoveryStalled) return
         const head = chain.getLatestBlock()._id
         if (p2p.lastRefreshHead !== head) {
             p2p.lastRefreshHead = head
@@ -738,6 +802,7 @@ let p2p = {
             p2p.recovering = false
             p2p.recoveringBlocks = []
             p2p.recoveredBlocks = {}
+            p2p.recoverRequest = null
         }
     },
     recordBlockFailure: (blockHash) => {
@@ -1132,6 +1197,7 @@ let p2p = {
                     events.emit('recover-giveup', 'error', { block: newBlock._id, attempts: p2p.recoverAttempt })
                     p2p.recovering = false
                     p2p.recoverAttempt = 0
+                    p2p.recoverRequest = null
                     // A giveup must not be permanent: a halted node that later
                     // regains a healthy peer set (leaders restarted, quorum
                     // restored) has to keep trying. Re-arm a bounded retry so the

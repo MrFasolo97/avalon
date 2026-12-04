@@ -176,6 +176,40 @@ let chain = {
                 cb(true, newBlock); return
             }
 
+            // One self-mined candidate per height, but only briefly. `prepareBlock()`
+            // gives every attempt a fresh timestamp (hence a new hash), so a leader
+            // that cannot finalise (stalled/partitioned chain) used to mint a new
+            // candidate on every worker tick: 133 possBlocks at one height, each
+            // re-broadcast, none reaching the COMMIT quorum.
+            //
+            // The cap must EXPIRE, though: after a halt the leader has to propose
+            // again or the chain can never recover. A stale self proposal whose
+            // predecessor/quorum never formed is replaced once it is older than
+            // one block time, so the hot loop is bounded while recovery still
+            // works (G12: kill 3 leaders, restart them, chain must resume).
+            const ownHeight = newBlock._id
+            const staleAfter = config.blockTime
+            const own = consensus.possBlocks.find(function(pb) {
+                return pb && pb.block && pb.block._id === ownHeight
+                    && pb.block.miner === process.env.NODE_OWNER
+            })
+            if (own) {
+                const age = Date.now() - (own.block.timestamp || 0)
+                if (age < staleAfter) {
+                    logr.debug('mineBlock: own candidate for ' + ownHeight
+                        + ' proposed ' + age + 'ms ago; not mining another yet')
+                    cb(null, newBlock)
+                    return
+                }
+                // Replace the stale self candidate with the fresh one.
+                consensus.possBlocks = consensus.possBlocks.filter(function(pb) {
+                    return !(pb && pb.block && pb.block._id === ownHeight
+                        && pb.block.miner === process.env.NODE_OWNER)
+                })
+                logr.debug('mineBlock: replacing stale own candidate for '
+                    + ownHeight + ' (age ' + age + 'ms)')
+            }
+
             // at this point transactions in the pool seem all validated
             // BUT with a different ts and without checking for double spend
             // so we will execute transactions in order and revalidate after each execution

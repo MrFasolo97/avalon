@@ -2,6 +2,11 @@
 # Run the automated Layer S/H drill suite.
 # Usage: run-all-drills.sh [--long]
 #   --long  include G2, G3, G4 (jail / standby promotion, 10-15 min each)
+#
+# NOT included: G12-halt-breaker-off.sh. It needs HALT_BREAKER=0 on every node
+# (docker-compose.drills-halt-breaker-off.yml), which would break G10/G11 (they
+# assert the breaker fires). Run G12 separately on a breaker-off stack:
+#   bash G12-halt-breaker-off.sh
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

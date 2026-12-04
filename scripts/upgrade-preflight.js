@@ -7,6 +7,9 @@
 //   G-1 version census     : every node reports the same /version
 //   G-2 schedule agreement : while nodes share a head height, /debug/statehash
 //                            agrees (catches F6/F7 before the strict flag day)
+//   G-6 consensus flags    : /consensus agrees on the chain-config gates and each
+//                            node reports the value its height implies
+//                            (singleVote/qcEnforce/haltBreaker)
 //
 // The log-based gate (G-3 "skips mismatch") and the backup gate (G-5) are local
 // to each node: G-3 is `grep "skips mismatch" <log>` and G-5 is the S0 snapshot.
@@ -20,6 +23,9 @@
 //   --minutes <n>           observation window for G-2 (default 5)
 //   --interval-ms <n>       poll interval (default 15000)
 //   --min-aligned <n>       aligned samples required to pass G-2 (default 3)
+//   --expect-single-vote <true|false>
+//                           expected singleVote for the current height (default:
+//                           derived from height: true at >= 14000000, else false)
 //   --json                  machine-readable output
 //   --help
 //
@@ -57,6 +63,10 @@ if (nodes.length < 2)
 const minutes = Number(arg('--minutes', DEFAULT_MINUTES))
 const intervalMs = Number(arg('--interval-ms', DEFAULT_INTERVAL_MS))
 const minAligned = Number(arg('--min-aligned', DEFAULT_MIN_ALIGNED))
+const expectSingleVoteArg = arg('--expect-single-vote', null)
+const expectSingleVoteOverride = expectSingleVoteArg === null
+    ? null
+    : /^(1|true|yes)$/i.test(expectSingleVoteArg)
 const asJson = process.argv.includes('--json')
 
 async function get(url, path) {
@@ -104,6 +114,24 @@ async function statehashOf(url) {
     } catch (e) {
         return null
     }
+}
+
+// Chain-config gates reported by /consensus. These are not per-node env vars:
+// every node must report the same value for the current height, and the value
+// must match what config.history implies (singleVote is false before 14,000,000).
+const SINGLE_VOTE_HEIGHT = 14000000
+
+async function consensusOf(url) {
+    try {
+        return await getJson(url, '/consensus')
+    } catch (e) {
+        return null
+    }
+}
+
+function expectedSingleVote(height, override) {
+    if (override !== null) return override
+    return Number(height) >= SINGLE_VOTE_HEIGHT
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
@@ -169,6 +197,61 @@ async function main() {
         process.stdout.write('G-2 schedule agreement: ' + aligned + ' aligned sample(s), '
             + mismatches + ' mismatch(es) (need >= ' + minAligned + ' aligned, 0 mismatch)\n')
         process.stdout.write('  ' + (agreementOk ? 'PASS' : 'FAIL') + '\n')
+    }
+
+    // ---- G-6 consensus flags: same chain-config gates + expected value at height ----
+    const flagDetails = {}
+    for (const n of nodes) {
+        const c = await consensusOf(n)
+        const h = await heightOf(n)
+        flagDetails[n] = {
+            height: h,
+            flags: c && c.flags ? {
+                singleVote: !!c.flags.singleVote,
+                qcEnforce: !!c.flags.qcEnforce,
+                haltBreaker: !!c.flags.haltBreaker
+            } : null
+        }
+    }
+    const flagProblems = []
+    const flagValues = {}
+    for (const n of nodes) {
+        const f = flagDetails[n].flags
+        if (!f) {
+            flagProblems.push(n + ': unreachable /consensus')
+            continue
+        }
+        flagValues[n] = f
+        const expected = expectedSingleVote(flagDetails[n].height, expectSingleVoteOverride)
+        if (f.singleVote !== expected)
+            flagProblems.push(n + ': singleVote=' + f.singleVote + ' but height '
+                + flagDetails[n].height + ' expects ' + expected)
+        if (f.qcEnforce)
+            flagProblems.push(n + ': qcEnforce=true (must stay false)')
+    }
+    const distinctFlagSets = Array.from(new Set(
+        Object.values(flagValues).map(f => f.singleVote + '/' + f.qcEnforce + '/' + f.haltBreaker)))
+    if (distinctFlagSets.length > 1)
+        flagProblems.push('nodes disagree on the consensus flags: ' + distinctFlagSets.join(' vs '))
+    const flagsOk = flagProblems.length === 0
+    report.gates.consensusFlags = { ok: flagsOk, nodes: flagDetails, problems: flagProblems }
+    report.ok = report.ok && flagsOk
+
+    if (!asJson) {
+        process.stdout.write('G-6 consensus flags:\n')
+        for (const n of nodes) {
+            const d = flagDetails[n]
+            process.stdout.write('  ' + n + ' @' + (d.height === null ? '?' : d.height) + ' — '
+                + (d.flags ? 'singleVote=' + d.flags.singleVote
+                    + ' qcEnforce=' + d.flags.qcEnforce
+                    + ' haltBreaker=' + d.flags.haltBreaker
+                    : 'unreachable') + '\n')
+        }
+        if (flagsOk) process.stdout.write('  PASS\n')
+        else {
+            process.stdout.write('  FAIL\n')
+            for (const p of flagProblems) process.stdout.write('    - ' + p + '\n')
+        }
     }
 
     if (asJson) process.stdout.write(JSON.stringify(report, null, 2) + '\n')

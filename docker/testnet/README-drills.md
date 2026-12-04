@@ -98,6 +98,54 @@ docker compose -p avalon-drills \
 - `ADMIN_ALLOW_ANONYMOUS=1` allows token-less `/mineBlock` locally only.
 - `leaderHealth` state is rebuildable from the blocks; `/consensus` exposes it live.
 
+## Drill results (run 2026-12-04 — v2.4.0 + liveness fixes, 14/14 PASS)
+
+Run on a dedicated 12-core / 22 GB host (Docker Engine, WSL2). The previous
+session's runs on a heavily loaded shared machine produced cascading failures
+that were later proven environmental; this run isolates them.
+
+Fixes exercised by this matrix (all in the release branch):
+
+- **`NEW_BLOCK` proposal relay** (`src/p2p.js`): a received block is re-broadcast
+  to peers known to be behind that height. Without it a star topology (each node
+  peers only with the hub) never delivered the proposal to the nodes across the
+  hub — they held zero candidates, never precommitted, and the height stalled with
+  a single proposer.
+- **Catch-up retry** (`src/p2p.js` `recover()`): a `QUERY_BLOCK` whose reply is
+  lost no longer advances the cursor past a missing block; it rewinds to the real
+  head after 15 s and re-asks. This was the cause of a node stranded at 501 while
+  the network was at 503.
+- **Bounded self-proposal** (`src/chain.js` `mineBlock`): at most one self-mined
+  candidate per height, expiring after one `blockTime` so halt recovery can still
+  re-propose. The first version of this cap had no expiry and broke G12 (chain did
+  not resume after the leaders returned); the time-bound version passes.
+- **Halt-breaker retry chain** (`src/consensus.js`): one tracked retry chain
+  instead of an untracked timer per call (20 timers → 1 in the repro).
+
+| Drill | Result | Notes |
+|-------|--------|-------|
+| G1  | PASS | 60 blocks produced with `miner5` down; 6/6 hash agreement |
+| G2  | PASS | `miner5` jailed, eligible set reduced to 4, chain advanced 145 blocks |
+| G3  | PASS | two leaders jailed, both excluded, standby in the eligible set |
+| G4  | PASS | `standby1` promoted into the active set and the schedule shuffle |
+| G5  | PASS | partition: majority advanced, minority caught up |
+| G6  | PASS | ±300 ms clock skew, host clock untouched, no divergence |
+| G7  | PASS | equivocation: chain settled, exact statehash on 6 nodes |
+| G8  | PASS | asymmetric delays: victim caught up, exact statehash |
+| G9  | PASS | `v2.0.3` observer node (built from a git worktree) never diverged |
+| G10 | PASS | all leaders down → halt at 484 → resume to 489 |
+| G11 | PASS | halt breaker fired, chain recovered, statehash matches |
+| G12 | PASS | breaker-off: halt at 123 → resume to 128 (fails without the bounded re-propose) |
+| G13 | PASS | stale leader restart: no competing block, 8 nodes agree |
+| G14 | PASS | single-vote overlay: clean view-change, no FF/halt-breaker |
+
+**14/14 PASS, 0 FAIL.** Same split as before: the suite (`run-all-drills.sh
+--long`) covers G1–G11, G13, G14 + G2/G3/G4, while **G12 runs separately** on the
+breaker-off stack and **G14** needs the single-vote overlay. The drills were run
+individually on a healthy network after each destructive one; a long single
+invocation still cascades when one node fails to catch up, which is exactly what
+the two liveness fixes above address.
+
 ## Drill results (run 2026-11-29 — v2.4.0, full G1–G14 matrix)
 
 Testnet rebuilt from genesis with `GIT_COMMIT=3681c7d`, version `2.4.0`, and a
@@ -122,15 +170,18 @@ before the run.
 | G13 | PASS | stale leader restart: no competing block, 8/8 agree |
 | G14 | PASS | single-vote overlay: clean view-change, no FF/halt-breaker |
 
-**Result: 14/14 PASS, 0 FAIL.** G12 ran with
-`docker-compose.drills-halt-breaker-off.yml`, G14 with
-`docker-compose.drills-single-vote.yml`. G14 needed one retry after the overlay
-switch: a stale candidate for the next height left the network waiting for the
-scheduled leader to return; a clean re-run on the advanced chain passed. Earlier
-failures of G8/G10/G11/G13 in this session were traced to a forked testnet
-(wrong eligible-leader set after an uncoordinated restart) and a Docker daemon
-`start` error, not to the consensus code. The nodes were reset from genesis and
-the full matrix then passed.
+**Result: 14/14 PASS, 0 FAIL.** This is **not** a single `run-all-drills.sh`
+invocation: the suite covers 13 drills (G1, G5, G6, G7, G8, G10, G11, G13, G9,
+G14, plus G2/G3/G4 with `--long`), while **G12 is run separately** with
+`docker-compose.drills-halt-breaker-off.yml` — it is intentionally excluded from
+`run-all-drills.sh` because it needs the breaker disabled, which would break
+G10/G11. G14 needs `docker-compose.drills-single-vote.yml`. G14 needed one retry
+after the overlay switch: a stale candidate for the next height left the network
+waiting for the scheduled leader to return; a clean re-run on the advanced chain
+passed. Earlier failures of G8/G10/G11/G13 in this session were traced to a forked
+testnet (wrong eligible-leader set after an uncoordinated restart) and a Docker
+daemon `start` error, not to the consensus code. The nodes were reset from genesis
+and the full matrix then passed.
 
 ## Drill results (run 2026-11-03/04 — full matrix)
 

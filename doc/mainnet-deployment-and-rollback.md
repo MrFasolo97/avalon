@@ -48,15 +48,19 @@ Three non-negotiables:
 | Rotation replacement | top-`L` minus jailed + **standby promotion** | H — `chain.js` `activeLeaderSet`/`standbyLeaderSet` | **yes — hard fork** |
 | Determinism fixes | canonical leader order (F6), epoch-schedule persistence (F7), one-proposer-per-round, halt stagger | S — `chain.js` `generateLeaders`/`minerWorker` | schedule-affecting |
 | Halt recovery | deterministic force-finalize rank + `FF_FETCH`/`FF_BLOCK`, monotone votes, `haltBreaker` recovery round | S — `consensus.js`, `p2p.js` | local recovery policy only (env `HALT_BREAKER=0`; never changes quorum/candidate selection; must be uniform or unset) |
+| Proposal relay | `NEW_BLOCK` re-broadcast to peers known to be behind the received height | S — `p2p.js` | none (wire format unchanged) |
+| Catch-up retry | a `QUERY_BLOCK` whose reply never arrives is retried from the real head instead of advancing the cursor past it | S — `p2p.js` | none |
 | Observability | `/consensus`, `/debug/statehash`, `/metrics`, `/events`, additive `/schedule` `/leader` `/allminers` `/block`; `scripts/avalon-watch.js` | S — `src/http/*` | none |
 | Vote ledger (shadow) | `QC_SHADOW` observer; `h` + `justify` on the wire | S0′ — `consensus.js`, `voteState.js` | none while shadow |
 
-**Single-vote enforcement is ON by default** (`config.singleVote: true`, chain config —
-no env). The view-change round election ships with this release: PRECOMMIT is round-aware
+**Single-vote enforcement is height-gated OFF** (`config.singleVote: false` at genesis, chain
+config — no env; activated at block `14,000,000` in `config.history`). Until that height
+`/consensus` reports `singleVote: false` on every node; from `14,000,000` it reports `true`.
+The view-change round election ships with this release: PRECOMMIT is round-aware
 (a higher-round backup is a legitimate handover) and COMMIT follows the node's own
 precommit lock, preferring the highest round with a precommit QC. `qcEnforce` stays OFF.
-This is a consensus-affecting default: every node must run the same build before the cutover
-and the G1–G11 drills must be green with the gate ON. Force-finalize fallback stays OFF
+Every node must run the same build before the cutover; the pre-`14,000,000` drills (G1–G13)
+must be green with the gate OFF and G14 with it ON. Force-finalize fallback stays OFF
 (`forceFinalizeFallback: false`) — no halt recovery by bypassing quorum. Also out: economy
 fork `#13330000` (already excluded — see the migration runbook).
 
@@ -93,8 +97,15 @@ entries (values already in the tree — do **not** edit without re-review):
 },
 13400000: {                       // Layer H — the real flag day
     skipStrict: true, standbyEnabled: true, canonicalLeaderOrder: true
+},
+14000000: {                       // S1' single-vote (INV-1) — one hash per (height, phase)
+    singleVote: true
 }
 ```
+
+`singleVote` stays **`false`** (the `config.history[0]` default) until `14,000,000`, then is
+**`true`** from that height. It is chain config, so every node switches at the same height
+with no operator action and no env var.
 
 * **Before `13,325,000`** the node behaves as today (plus the always-on F2/F6/F7/one-proposer
   fixes, which are safe and not height-gated).
@@ -104,6 +115,8 @@ entries (values already in the tree — do **not** edit without re-review):
 * **`13,400,000`+** (effective at the first epoch boundary): strict `skips` validation +
   standby promotion + canonical order. **Old nodes can no longer validate** — every leader and
   every public validator must be upgraded before this height.
+* **`14,000,000`+**: `singleVote` turns on (INV-1, one hash per height/phase per signer). Same
+  build everywhere is required; the G14 drill covers this boundary.
 
 ---
 
@@ -152,13 +165,14 @@ once passed).
 | G-1 | **Version census** | `scripts/upgrade-preflight.js` (below), or `curl -s localhost:3001/version` on every node; `NODE_STATUS`/`/peers` carry it too | 5/5 current leaders + 100% of known public validators on the frozen tag. A leader already jailed/absent is excluded (it cannot produce). |
 | G-2 | **Schedule agreement** | `scripts/upgrade-preflight.js` (below), or compare `/debug/statehash` and `/schedule` across all upgraded nodes | identical for ≥ **1,000 consecutive blocks** (catches F6/F7) |
 | G-3 | **Warn-mode clean** | `grep "skips mismatch" <log>` | **zero** for ≥ 1,000 blocks with `skipStrict: false` |
-| G-4 | **Drill matrix** | `bash docker/testnet/drills/run-all-drills.sh --long` on the **exact release artifact** | G1–G12 **green**, including G11 (halt breaker) |
+| G-4 | **Drill matrix** | `bash docker/testnet/drills/run-all-drills.sh --long` on the **exact release artifact**, plus `bash G12-halt-breaker-off.sh` on a breaker-off stack | G1–G11, G13, G14, and G2/G3/G4 **green** in the suite; **G12 green** in its own run (it needs `HALT_BREAKER=0`, which would break G10/G11) |
 | G-5 | **Rollback artifact** | per node, before `H` | pre-`H` DB snapshot + `blocks.bson` copy stored and verified |
+| G-6 | **Consensus flags** | `scripts/upgrade-preflight.js` (G-6), or `curl /consensus` on every node | every node reports the **same** `haltBreaker`, `qcEnforce: false`, and a `singleVote` that matches its height (`false` before `14,000,000`, `true` from it) |
 
 `G-2`/`G-3` are the ones that matter: a mismatch there means two nodes disagree on the ladder,
 and `H_strict` would turn that into a rejected block instead of a warning.
 
-**G-1/G-2 automated** — `scripts/upgrade-preflight.js` (read-only, no DB) runs the online gates
+**G-1/G-2/G-6 automated** — `scripts/upgrade-preflight.js` (read-only, no DB) runs the online gates
 and exits non-zero on any failure:
 
 ```bash
@@ -166,7 +180,11 @@ AVALON_URLS='http://leader1:3001,http://leader2:3001,...' \
   node scripts/upgrade-preflight.js --minutes 20 --min-aligned 5
 # G-1 version census (all nodes must report the frozen tag)
 # G-2 schedule agreement (aligned /debug/statehash, 0 mismatches)
+# G-6 consensus flags (singleVote matches the height, qcEnforce false, haltBreaker uniform)
 ```
+
+Use `--expect-single-vote true|false` to pin the expected `singleVote` explicitly (by default
+G-6 derives it from the head height against the `14,000,000` activation).
 
 Run it for the whole observation window (≥ 1,000 blocks ≈ 50 min at 3 s); `--json` gives
 machine-readable output for the checkpoint log. G-3 (logs) and G-5 (backups) stay per-node.
@@ -221,7 +239,7 @@ see the row below.)
 | Variable | Default | Ship value | Meaning |
 |---|---|---|---|
 | `HALT_BREAKER` | on (when `config.haltBreaker`) | leave unset on every node | `0` disables **only** the 21 s halt-breaker recovery round on that node. It does **not** lower the 2/3 FF quorum (4/5), change candidate selection, or enable any sub-quorum fallback. Never set it on a subset of the fleet: mixed nodes take different recovery paths at the same height. If an incident requires suppression, set `0` on **all** nodes before the window; otherwise leave unset. See §9. |
-| `CONSENSUS_SINGLE_VOTE` | **off** | **deprecated — do not set** | S1′ single-vote is **chain config** (`config.singleVote`), **not** an env var: a per-node switch would let one node refuse its own votes and diverge. It is now **ON by default** (`true` in `config.history[0]`) — verify `/consensus` reports `singleVote: true` on every node. Same rule for `QC_ENFORCE` → `config.qcEnforce` (still off). |
+| `CONSENSUS_SINGLE_VOTE` | **off** | **deprecated — do not set** | S1′ single-vote is **chain config** (`config.singleVote`), **not** an env var: a per-node switch would let one node refuse its own votes and diverge. It is **OFF until block `14,000,000`** (`false` in `config.history[0]`, `true` in the `14000000` entry) — verify `/consensus` reports `singleVote: false` before that height and `true` from it. Same rule for `QC_ENFORCE` → `config.qcEnforce` (still off). |
 | `QC_SHADOW` | off | `1` recommended | enables the read-only vote-ledger observer (logs `QC-*`, refuses nothing) |
 | `VOTE_STATE_PATH` | `./state/vote_state.json` | leave default | crash-safe vote record (local file, never chain data) |
 | `SCHEDULE_PERSIST_PATH` | `./state/schedule.json` | leave default | persisted epoch schedule (fixes F7 restart divergence) |
@@ -339,7 +357,7 @@ the standby heights — must be settled before the artifact is published (§4/§
 - [ ] P2P port reachable from the internet; HTTP port per policy.
 - [ ] `git checkout <tag>` + `npm ci`; `git describe --tags` matches the coordinator's.
 - [ ] `state/` directory exists and is writable (vote_state.json + schedule.json).
-- [ ] `HALT_BREAKER` unset on every node (or uniformly `0` only for a coordinated breaker-off drill/incident), `QC_SHADOW=1`; no S1′ env set. `GET /consensus` shows `singleVote: true`, `qcEnforce: false` and the same `haltBreaker` flag on every node.
+- [ ] `HALT_BREAKER` unset on every node (or uniformly `0` only for a coordinated breaker-off drill/incident), `QC_SHADOW=1`; no S1′ env set. `GET /consensus` shows the expected `singleVote` for the current height (`false` before `14,000,000`, `true` from it), `qcEnforce: false` and the same `haltBreaker` flag on every node.
 - [ ] Backups taken: `blocks.bson` + index, Mongo dump, `.env`, previous commit.
 
 **Launch day — checkpoints**
@@ -450,6 +468,34 @@ External systems that credit deposits, mint wrapped assets, or release bridge fu
 
 Treat `maxReorgDepth` as a chain-wide safety parameter. Raising it increases the maximum
 proof-gated rollback window and therefore increases the required confirmation depth.
+
+---
+
+## 11.2 Catch-up and proposal relay (liveness, not finality)
+
+Two liveness paths decide whether a node that missed blocks (a partition, a restart, a
+leader that was down) can rejoin and whether a proposal reaches every voting node.
+Neither changes finality, quorum or candidate ranking.
+
+**Proposal relay (`p2p.js`, `NEW_BLOCK`).** A received block is re-broadcast to the peers
+this node knows are **behind** the block's height (`node_status.head_block < block._id`),
+skipping the sender. Without it a star topology — typical of a testnet where every node
+peers only with a hub — never delivers the proposal to the nodes on the hub's other side,
+so they hold no candidate, never precommit, and the height stalls with a single proposer.
+Nodes that already have the block are skipped, and `consensus.round()` dedupes by hash, so
+a mesh does not amplify the message.
+
+**Catch-up retry (`p2p.js`, `recover()`).** Recovery asks peers for `head+1` with
+`QUERY_BLOCK` and advances its cursor **when the block is applied**. If a reply is lost
+(slow or rate-limited socket, peer restarting), the in-flight request
+(`p2p.recoverRequest`) ages past `RECOVER_BLOCK_TIMEOUT` (15 s) and recovery **rewinds to
+the local head and re-asks the same height** instead of moving on. The watchdog
+(`refresh()`) is also allowed to run while a recovery is stalled, so a single lost reply
+cannot strand the node behind forever.
+
+Both are observable: a stuck catch-up logs `Recovery stalled at block #N (head M): no
+reply, retrying from the head`, and a node that missed a proposal logs the usual
+`T<n> R0-… R1-…` lines once the relay delivers it.
 
 ---
 

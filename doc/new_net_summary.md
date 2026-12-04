@@ -1,12 +1,11 @@
 # Summary of changes and new features on branch `new_net`
 
 **Branch:** `new_net` of `/home/fasolo97/projects/dtube_all/avalon`  
-**Current HEAD:** `3403afb` - `fix(consensus): prevent stale-head restarts from forking the chain`  
-**Last change date:** 2026-11-20 18:36:02 +0100  
-**Reference merge:** fast-forward from `ae936e6` (2025-09-20) to `3403afb`, incorporating the work of `feat/auto-force-finalize` and `feat/view-change`.  
-**Tags touched:** `v2.0.0`, `v2.0.1`, `v2.0.2`, `v2.0.3`, `v2.1.0`, `v2.2.0`.  
+**Current HEAD:** `899c80c` - `docs(drills): record the v2.4.0 G1-G14 results`  
+**Last change date:** 2026-11-30  
+**Tags touched:** `v2.0.0`, `v2.0.1`, `v2.0.2`, `v2.0.3`, `v2.1.0`, `v2.2.0` (`v2.4.0` is the pending release tag for this branch tip).  
 
-The branch evolved from a transitional codebase to a mature release (v2.2.0) with hardened consensus mechanisms, security hardening, a structured testnet, monitoring and operational documentation. The main areas are below.
+The branch evolved from a transitional codebase to a mature release (v2.4.0) with hardened consensus mechanisms, security hardening, a structured testnet, monitoring and operational documentation. The main areas are below.
 
 ---
 
@@ -49,10 +48,20 @@ Main files: `src/p2p.js`, `src/chain.js`.
 
 New features:
 - **Catch-up resilient** to rate-limit disconnects.
+- **Proposal relay on `NEW_BLOCK`**: a received block is re-broadcast to peers known to be
+  behind that height. Without it a star topology (every node peers only with a hub) never
+  delivers the proposal across the hub, so remote nodes hold no candidate and the height
+  stalls with a single proposer.
+- **Catch-up retry on a lost reply**: `recover()` tracks the in-flight `QUERY_BLOCK` and,
+  when no reply arrives within 15 s, rewinds to the real head and re-asks the same height
+  instead of advancing the cursor past a missing block. The watchdog (`refresh()`) also
+  runs while a recovery is stalled, so one lost packet cannot strand a node behind.
 - **Chain divergence detected and reported** to peers.
 - **NODE_STATUS** enriched with `pending_head`, recovery flag, release version (`package.json`).
 - **Peer shuffle** and normalized keepalive, limited WebSocket payload size.
-- **Pruning of stale possBlocks** to avoid halt after catch-up.
+- **Pruning of stale possBlocks** to avoid halt after catch-up; **bounded self-proposal**
+  in `mineBlock` (one candidate per height, expiring after one `blockTime` so halt recovery
+  can still re-propose).
 - **`addBlock` idempotency** for duplicate heights and in-memory check before MongoDB.
 
 ---
@@ -146,13 +155,13 @@ Added ~25 new files in `test/`:
 - **`sharp` updated** to `^0.35.5`.
 - **`package-lock.json` tracked**.
 - **GitHub Actions CI** (`/.github/workflows/ci.yml`) for lint and tests.
-- **Released versions**: v2.0.0, v2.0.1, v2.0.2, v2.0.3, v2.1.0, v2.2.0.
+- **Released versions**: v2.0.0, v2.0.1, v2.0.2, v2.0.3, v2.1.0, v2.2.0. Unreleased branch tip: **v2.4.0**.
 
 ---
 
 ## Operator notes
 
-- `new_net` is now aligned with `v2.2.0` and includes Layer S/H + view-change.
+- `new_net` is now aligned with `v2.4.0` and includes Layer S/H + view-change (`singleVote` activates at block `14,000,000`).
 - Economics fork #13330000 is not enabled: migration from `new_net` to the new code follows the **no-econs** runbook.
 - To verify the active version: `GET /version` once the node is running.
 - For tests: `npm test` and `npm run lint` (currently 0 errors).

@@ -320,5 +320,164 @@ test('force finalize re-arms the backstop for already-queued next-height candida
     }
 })
 
+console.log('\n--- R: a hash-less candidate must never crash the FF resolver ---')
+
+test('_resolveForceFinalize ignores proposals without a usable block hash', () => {
+    reset()
+    testEligible = ['alice', 'me']
+    const savedApply = consensus._applyForceFinalize
+    let appliedWinner = null
+    try {
+        consensus._applyForceFinalize = (height, winner) => { appliedWinner = { height, winner } }
+        // A peer relayed a partial block (no hash). It used to be ranked first
+        // and then `best.hash.substr` threw, taking the node down.
+        consensus.ffProposals = {
+            height: 1,
+            proposals: {
+                a: { block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } },
+                partial: { block: { _id: 1, miner: 'bob', timestamp: 500 } },
+                broken: { block: null }
+            },
+            respondents: { alice: 'a', me: 'a' }
+        }
+        consensus.ffVote = { height: 1, hash: 'a', rank: chain.deriveBlockRank({ _id: 1, hash: 'a', timestamp: 1000 }) }
+        assert.doesNotThrow(() => consensus._resolveForceFinalize(1, 0, 3))
+        assert.ok(appliedWinner, 'the valid candidate must still be finalized')
+        assert.strictEqual(appliedWinner.winner.block.hash, 'a')
+    } finally {
+        consensus._applyForceFinalize = savedApply
+    }
+})
+
+test('_forceFinalize never ranks a candidate without a block hash', () => {
+    reset()
+    testEligible = ['alice', 'me']
+    const savedForceFinalize = config.forceFinalize
+    const savedSchedule = consensus.scheduleForceFinalize
+    const savedApply = consensus._applyForceFinalize
+    const savedSign = consensus.signMessage
+    const savedBroadcast = p2p.broadcast
+    try {
+        config.forceFinalize = true
+        consensus.scheduleForceFinalize = () => {}
+        consensus._applyForceFinalize = () => {}
+        // signing needs real keys; only the candidate bookkeeping is under test
+        consensus.signMessage = () => ({})
+        p2p.broadcast = () => {}
+        consensus.possBlocks = [
+            { block: { _id: 1, miner: 'bob', timestamp: 500 } },
+            { block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } }
+        ]
+        assert.doesNotThrow(() => consensus._forceFinalize(1))
+        assert.ok(consensus.ffProposals, 'the valid candidate must still open an FF round')
+        assert.deepStrictEqual(Object.keys(consensus.ffProposals.proposals), ['a'])
+    } finally {
+        config.forceFinalize = savedForceFinalize
+        consensus.scheduleForceFinalize = savedSchedule
+        consensus._applyForceFinalize = savedApply
+        consensus.signMessage = savedSign
+        p2p.broadcast = savedBroadcast
+    }
+})
+
+console.log('\n--- R: the breaker must keep at most ONE pending retry chain ---')
+
+test('repeated runHaltBreaker with too few respondents does not leak timers', () => {
+    reset()
+    testEligible = ['alice', 'bob', 'carol', 'dave', 'erin']
+    consensus.possBlocks = [{ block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } }]
+    // only our own vote -> 1/5, never enough to fire
+    consensus.ffProposals = {
+        height: 1,
+        proposals: { a: { block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } } },
+        respondents: { alice: 'a' },
+        respondentTs: { alice: Date.now() }
+    }
+
+    const realSetTimeout = global.setTimeout
+    let live = 0
+    global.setTimeout = function (fn, ms, ...rest) {
+        const counted = ms === 5000
+        if (counted) live++
+        const inner = counted
+            ? function () { live--; return fn.apply(this, arguments) }
+            : fn
+        const h = realSetTimeout(inner, ms, ...rest)
+        return h
+    }
+    try {
+        for (let i = 0; i < 25; i++) {
+            consensus.haltBreakerTimeout = null
+            consensus.runHaltBreaker(1)
+        }
+        assert.strictEqual(live, 1,
+            'exactly one 5s retry must be pending, found ' + live)
+        assert.ok(consensus.haltBreakerRetry, 'the retry timer must be tracked')
+        assert.strictEqual(consensus.haltBreakerRetryHeight, 1)
+    } finally {
+        global.setTimeout = realSetTimeout
+        clearTimeout(consensus.haltBreakerRetry)
+        consensus.haltBreakerRetry = null
+        consensus.haltBreakerRetryHeight = null
+    }
+})
+
+test('cancelHaltBreaker clears the pending retry chain', () => {
+    reset()
+    testEligible = ['alice', 'bob', 'carol', 'dave', 'erin']
+    consensus.possBlocks = [{ block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } }]
+    consensus.ffProposals = {
+        height: 1,
+        proposals: { a: { block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } } },
+        respondents: { alice: 'a' },
+        respondentTs: { alice: Date.now() }
+    }
+    consensus.runHaltBreaker(1)
+    assert.ok(consensus.haltBreakerRetry, 'a retry should be pending after an empty vote')
+    consensus.cancelHaltBreaker()
+    assert.strictEqual(consensus.haltBreakerRetry, null)
+    assert.strictEqual(consensus.haltBreakerRetryHeight, null)
+})
+
+test('split votes also keep a single retry chain', () => {
+    reset()
+    testEligible = ['alice', 'bob', 'carol']
+    consensus.possBlocks = [
+        { block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } },
+        { block: { _id: 1, hash: 'b', miner: 'bob', timestamp: 2000 } }
+    ]
+    consensus.ffProposals = {
+        height: 1,
+        proposals: {
+            a: { block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } },
+            b: { block: { _id: 1, hash: 'b', miner: 'bob', timestamp: 2000 } }
+        },
+        respondents: { alice: 'a', bob: 'b', carol: 'a' },
+        respondentTs: { alice: Date.now(), bob: Date.now(), carol: Date.now() }
+    }
+    const realSetTimeout = global.setTimeout
+    let live = 0
+    global.setTimeout = function (fn, ms, ...rest) {
+        const counted = ms === 5000
+        if (counted) live++
+        const inner = counted
+            ? function () { live--; return fn.apply(this, arguments) }
+            : fn
+        return realSetTimeout(inner, ms, ...rest)
+    }
+    try {
+        for (let i = 0; i < 10; i++) {
+            consensus.haltBreakerTimeout = null
+            consensus.runHaltBreaker(1)
+        }
+        assert.strictEqual(live, 1, 'split votes must not multiply retry timers, found ' + live)
+    } finally {
+        global.setTimeout = realSetTimeout
+        clearTimeout(consensus.haltBreakerRetry)
+        consensus.haltBreakerRetry = null
+        consensus.haltBreakerRetryHeight = null
+    }
+})
+
 console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED') + ' (' + passed + ' passed, ' + failed + ' failed)')
 process.exit(failed === 0 ? 0 : 1)

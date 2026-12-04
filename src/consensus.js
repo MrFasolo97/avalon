@@ -91,6 +91,9 @@ let consensus = {
     ffVote: null,
     ffMonotoneRejects: 0,
     haltBreakerTimeout: null,
+    // Single tracked retry chain for a breaker that could not fire yet.
+    haltBreakerRetry: null,
+    haltBreakerRetryHeight: null,
     possBlocks: [],
     // View-change: when a candidate for a height was first seen, and the pending
     // commit-retry timer per height (see castVote COMMIT).
@@ -1344,6 +1347,28 @@ let consensus = {
     cancelHaltBreaker: () => {
         clearTimeout(consensus.haltBreakerTimeout)
         consensus.haltBreakerTimeout = null
+        clearTimeout(consensus.haltBreakerRetry)
+        consensus.haltBreakerRetry = null
+        consensus.haltBreakerRetryHeight = null
+    },
+    // Retry the breaker when it could not fire yet (not enough respondents, or a
+    // split vote). There must be AT MOST ONE such retry chain: every attempt
+    // re-arms itself, so an untracked timer per call multiplies without bound.
+    // On a stalled chain (every drill that halts the leaders) that leak spawned
+    // thousands of concurrent chains, each logging every 5 s until the node hit
+    // the V8 heap limit — the real cause of miner3's OOM.
+    scheduleHaltBreakerRetry: (height) => {
+        if (height !== chain.getLatestBlock()._id + 1) return
+        if (consensus.haltBreakerRetry && consensus.haltBreakerRetryHeight === height) return
+        clearTimeout(consensus.haltBreakerRetry)
+        consensus.haltBreakerRetryHeight = height
+        consensus.haltBreakerRetry = setTimeout(() => {
+            consensus.haltBreakerRetry = null
+            consensus.haltBreakerRetryHeight = null
+            consensus.runHaltBreaker(height)
+        }, 5000)
+        if (consensus.haltBreakerRetry.unref)
+            consensus.haltBreakerRetry.unref()
     },
     scheduleHaltBreaker: () => {
         if (!haltBreakerEnabled()) return
@@ -1367,7 +1392,7 @@ let consensus = {
         if (height !== chain.getLatestBlock()._id + 1) return
 
         const eligible = consensus.eligibleLeaders(height)
-        const candidates = consensus.possBlocks.filter(pb => pb.block._id === height)
+        const candidates = consensus.usableCandidates(height)
         if (candidates.length === 0) {
             logr.warn('Halt breaker has no candidates for height ' + height)
             return
@@ -1431,11 +1456,8 @@ let consensus = {
                 + respondentNames.length + '/' + eligible.length + ' respondents'
                 + (missing.length ? ' (missing ' + missing.join(',') + ')' : '')
                 + ', need >= 3 and > E-q (' + (eligible.length - quorum) + ')')
-            // Re-arm: the missing nodes may still show up.
-            if (height === chain.getLatestBlock()._id + 1) {
-                const retry = setTimeout(() => consensus.runHaltBreaker(height), 5000)
-                if (retry.unref) retry.unref()
-            }
+            // Re-arm: the missing nodes may still show up. One tracked chain only.
+            consensus.scheduleHaltBreakerRetry(height)
             return
         }
 
@@ -1445,10 +1467,7 @@ let consensus = {
         const bestHash = Object.keys(hashVotes).reduce((a, b) => hashVotes[a] > hashVotes[b] ? a : b)
         if (hashVotes[bestHash] !== respondentNames.length) {
             logr.warn('Halt breaker cannot fire for height ' + height + ': split vote', hashVotes)
-            if (height === chain.getLatestBlock()._id + 1) {
-                const retry = setTimeout(() => consensus.runHaltBreaker(height), 5000)
-                if (retry.unref) retry.unref()
-            }
+            consensus.scheduleHaltBreakerRetry(height)
             return
         }
 
@@ -1522,6 +1541,14 @@ let consensus = {
 
         return threshold
     },
+    // Candidates that may be ranked, voted on and finalized. The block must
+    // carry a usable hash: every step below (candidateHashes, the proposal map
+    // key, the rank comparison and the log lines) dereferences block.hash, and
+    // an undefined hash used to throw inside the FF resolver and kill the node
+    // (`best.hash.substr` on a partial block relayed by a peer).
+    usableCandidates: (height) => consensus.possBlocks.filter(pb =>
+        pb && pb.block && pb.block._id === height
+        && typeof pb.block.hash === 'string' && pb.block.hash.length > 0),
     _forceFinalize: (height, candidateRetry) => {
         consensus.forceFinalizeTimeout = null
         if (consensus.finalizing) return
@@ -1535,7 +1562,7 @@ let consensus = {
             return
         }
 
-        let candidates = consensus.possBlocks.filter(pb => pb.block._id === height)
+        let candidates = consensus.usableCandidates(height)
         if (candidates.length === 0) {
             logr.warn('Force finalize has no candidates for height ' + height)
             consensus.finalizing = false
@@ -1611,9 +1638,12 @@ let consensus = {
             return
         }
 
-        const allCandidates = Object.values(consensus.ffProposals.proposals)
+        // Drop any partial entry a peer may have contributed (no block, no
+        // hash): everything below ranks, tallies and logs by block.hash.
+        const allCandidates = Object.values(consensus.ffProposals.proposals).filter(c =>
+            c && c.block && typeof c.block.hash === 'string' && c.block.hash.length > 0)
         if (allCandidates.length === 0) {
-            logr.error('FF resolve: no proposals for height ' + height)
+            logr.error('FF resolve: no usable proposals for height ' + height)
             consensus.ffProposals = null
             consensus.finalizing = false
             return
@@ -1631,7 +1661,7 @@ let consensus = {
             && chain.compareBlockRank(chain.deriveBlockRank(best), ownRank) < 0) {
                 consensus.ffProposals.respondents[ownName] = best.hash
                 consensus.ffVote = { height: height, hash: best.hash, rank: chain.deriveBlockRank(best) }
-                logr.cons('FF monotone: own vote moved to better candidate ' + height + '#' + best.hash.substr(0, 8))
+                logr.cons('FF monotone: own vote moved to better candidate ' + height + '#' + String(best.hash).substr(0, 8))
             }
         }
 
@@ -1665,13 +1695,13 @@ let consensus = {
 
         // Find the block for bestHash
         const bestBlock = allCandidates.find(c => c.block.hash === bestHash)
-        if (!bestBlock) 
-            logr.error('FF resolve: best hash ' + bestHash.substr(0, 8) + ' not found among candidates, using local winner')
+        if (!bestBlock)
+            logr.error('FF resolve: best hash ' + String(bestHash).substr(0, 8) + ' not found among candidates, using local winner')
         
 
         if (hasQuorum) {
-            if (bestBlock && bestBlock.block.hash !== allCandidates[0].block.hash) 
-                logr.info('Anti-fork: quorum selected ' + height + '#' + bestBlock.block.hash.substr(0, 8) + ' by ' + bestBlock.block.miner + ' (local was ' + allCandidates[0].block.miner + ')')
+            if (bestBlock && bestBlock.block.hash !== allCandidates[0].block.hash)
+                logr.info('Anti-fork: quorum selected ' + height + '#' + String(bestBlock.block.hash).substr(0, 8) + ' by ' + bestBlock.block.miner + ' (local was ' + allCandidates[0].block.miner + ')')
             
             consensus.ffProposals = null
             consensus._applyForceFinalize(height, bestBlock || allCandidates[0], candidateRetry)

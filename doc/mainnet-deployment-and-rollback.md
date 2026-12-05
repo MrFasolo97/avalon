@@ -48,7 +48,7 @@ Three non-negotiables:
 | Rotation replacement | top-`L` minus jailed + **standby promotion** | H — `chain.js` `activeLeaderSet`/`standbyLeaderSet` | **yes — hard fork** |
 | Determinism fixes | canonical leader order (F6), epoch-schedule persistence (F7), one-proposer-per-round, halt stagger | S — `chain.js` `generateLeaders`/`minerWorker` | schedule-affecting |
 | Halt recovery | deterministic force-finalize rank + `FF_FETCH`/`FF_BLOCK`, monotone votes, `haltBreaker` recovery round | S — `consensus.js`, `p2p.js` | local recovery policy only (env `HALT_BREAKER=0`; never changes quorum/candidate selection; must be uniform or unset) |
-| Proposal relay | `NEW_BLOCK` re-broadcast to peers known to be behind the received height | S — `p2p.js` | none (wire format unchanged) |
+| Proposal relay | `NEW_BLOCK` validated first (hash, height window, signature, scheduled miner, dedupe), then re-broadcast to peers behind the height | S — `p2p.js` | none (wire format unchanged) |
 | Catch-up retry | a `QUERY_BLOCK` whose reply never arrives is retried from the real head instead of advancing the cursor past it | S — `p2p.js` | none |
 | Observability | `/consensus`, `/debug/statehash`, `/metrics`, `/events`, additive `/schedule` `/leader` `/allminers` `/block`; `scripts/avalon-watch.js` | S — `src/http/*` | none |
 | Vote ledger (shadow) | `QC_SHADOW` observer; `h` + `justify` on the wire | S0′ — `consensus.js`, `voteState.js` | none while shadow |
@@ -477,13 +477,31 @@ Two liveness paths decide whether a node that missed blocks (a partition, a rest
 leader that was down) can rejoin and whether a proposal reaches every voting node.
 Neither changes finality, quorum or candidate ranking.
 
-**Proposal relay (`p2p.js`, `NEW_BLOCK`).** A received block is re-broadcast to the peers
+**Proposal relay (`p2p.js`, `NEW_BLOCK`).** A received block is relayed to the peers
 this node knows are **behind** the block's height (`node_status.head_block < block._id`),
 skipping the sender. Without it a star topology — typical of a testnet where every node
 peers only with a hub — never delivers the proposal to the nodes on the hub's other side,
 so they hold no candidate, never precommit, and the height stalls with a single proposer.
 Nodes that already have the block are skipped, and `consensus.round()` dedupes by hash, so
 a mesh does not amplify the message.
+
+The relay is **gated on validation**, because a block that nobody checked must never leave
+this node. `handleNewBlock()` accepts a proposal only when all of the following hold, and
+only then updates the sender's `node_status.head_block` and forwards the message:
+
+- `block.hash` is a non-empty string and `block._id` is an integer;
+- the height is inside a narrow window above our head
+  (`head < _id <= head + 16`, `MAX_PROPOSAL_WINDOW`). An arbitrary `_id` (10^12) is
+  dropped: it could not be validated against our chain, and using it to raise a peer's
+  advertised head would mislead `recover()`;
+- the block carries a signature that verifies against that miner's leader key from the
+  in-memory schedule (`ecdsaVerify`); the full hash + account-authority check still runs
+  in `consensus.round()` / `isValidNewBlock()`;
+- the miner is scheduled in the ladder for that height;
+- the hash has not already been relayed (bounded cache, 2048 entries, oldest evicted).
+
+Without these gates one malicious peer could make honest nodes relay a forged block to
+each other and saturate the per-node message rate limit until they disconnected.
 
 **Catch-up retry (`p2p.js`, `recover()`).** Recovery asks peers for `head+1` with
 `QUERY_BLOCK` and advances its cursor **when the block is applied**. If a reply is lost

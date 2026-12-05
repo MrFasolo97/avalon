@@ -48,10 +48,13 @@ Main files: `src/p2p.js`, `src/chain.js`.
 
 New features:
 - **Catch-up resilient** to rate-limit disconnects.
-- **Proposal relay on `NEW_BLOCK`**: a received block is re-broadcast to peers known to be
+- **Proposal relay on `NEW_BLOCK`**: a received block is relayed to peers known to be
   behind that height. Without it a star topology (every node peers only with a hub) never
   delivers the proposal across the hub, so remote nodes hold no candidate and the height
-  stalls with a single proposer.
+  stalls with a single proposer. The relay is **gated on validation** — hash, height window
+  (`head+1..head+16`), block signature against the miner's leader key, scheduled miner, and
+  a bounded relay-once cache — and the sender's `node_status.head_block` is only updated
+  after those checks pass, so a forged proposal cannot be amplified or poison `recover()`.
 - **Catch-up retry on a lost reply**: `recover()` tracks the in-flight `QUERY_BLOCK` and,
   when no reply arrives within 15 s, rewinds to the real head and re-asks the same height
   instead of advancing the cursor past a missing block. The watchdog (`refresh()`) also

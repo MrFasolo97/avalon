@@ -49,7 +49,7 @@ Three non-negotiables:
 | Determinism fixes | canonical leader order (F6), epoch-schedule persistence (F7), one-proposer-per-round, halt stagger | S — `chain.js` `generateLeaders`/`minerWorker` | schedule-affecting |
 | Halt recovery | deterministic force-finalize rank + `FF_FETCH`/`FF_BLOCK`, monotone votes, `haltBreaker` recovery round | S — `consensus.js`, `p2p.js` | local recovery policy only (env `HALT_BREAKER=0`; never changes quorum/candidate selection; must be uniform or unset) |
 | Proposal relay | `NEW_BLOCK` validated first (hash, height window, signature, scheduled miner, dedupe), then re-broadcast to peers behind the height | S — `p2p.js` | none (wire format unchanged) |
-| Catch-up retry | a `QUERY_BLOCK` whose reply never arrives is retried from the real head instead of advancing the cursor past it | S — `p2p.js` | none |
+| Catch-up retry | every pending `QUERY_BLOCK` is tracked per height; the oldest unanswered height above the head is retried from the real head | S — `p2p.js` | none |
 | Observability | `/consensus`, `/debug/statehash`, `/metrics`, `/events`, additive `/schedule` `/leader` `/allminers` `/block`; `scripts/avalon-watch.js` | S — `src/http/*` | none |
 | Vote ledger (shadow) | `QC_SHADOW` observer; `h` + `justify` on the wire | S0′ — `consensus.js`, `voteState.js` | none while shadow |
 
@@ -504,12 +504,13 @@ Without these gates one malicious peer could make honest nodes relay a forged bl
 each other and saturate the per-node message rate limit until they disconnected.
 
 **Catch-up retry (`p2p.js`, `recover()`).** Recovery asks peers for `head+1` with
-`QUERY_BLOCK` and advances its cursor **when the block is applied**. If a reply is lost
-(slow or rate-limited socket, peer restarting), the in-flight request
-(`p2p.recoverRequest`) ages past `RECOVER_BLOCK_TIMEOUT` (15 s) and recovery **rewinds to
-the local head and re-asks the same height** instead of moving on. The watchdog
-(`refresh()`) is also allowed to run while a recovery is stalled, so a single lost reply
-cannot strand the node behind forever.
+`QUERY_BLOCK` and advances its cursor **when the block is applied**. The send time is
+tracked **per height** (`p2p.pendingRequests`), not in a single slot: a reply for
+`head+2` arriving while `head+1` was dropped must not hide the older stall. The oldest
+pending height above the local head that has aged past `RECOVER_BLOCK_TIMEOUT` (15 s)
+triggers a **rewind to the local head and a re-ask of that same height**; a `BLOCK` reply
+clears only its own height. The watchdog (`refresh()`) also runs while a recovery is
+stalled, so a single lost reply cannot strand the node behind forever.
 
 Both are observable: a stuck catch-up logs `Recovery stalled at block #N (head M): no
 reply, retrying from the head`, and a node that missed a proposal logs the usual

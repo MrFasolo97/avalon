@@ -55,10 +55,12 @@ New features:
   (`head+1..head+16`), block signature against the miner's leader key, scheduled miner, and
   a bounded relay-once cache — and the sender's `node_status.head_block` is only updated
   after those checks pass, so a forged proposal cannot be amplified or poison `recover()`.
-- **Catch-up retry on a lost reply**: `recover()` tracks the in-flight `QUERY_BLOCK` and,
-  when no reply arrives within 15 s, rewinds to the real head and re-asks the same height
-  instead of advancing the cursor past a missing block. The watchdog (`refresh()`) also
-  runs while a recovery is stalled, so one lost packet cannot strand a node behind.
+- **Catch-up retry on a lost reply**: `recover()` tracks the send time of **every**
+  pending `QUERY_BLOCK` per height; when the oldest unanswered height above the local head
+  ages past 15 s, recovery rewinds to the real head and re-asks that height instead of
+  advancing the cursor past it. A later reply (`head+2`) no longer masks a dropped
+  `head+1`. The watchdog (`refresh()`) also runs while a recovery is stalled, so one lost
+  packet cannot strand a node behind.
 - **Chain divergence detected and reported** to peers.
 - **NODE_STATUS** enriched with `pending_head`, recovery flag, release version (`package.json`).
 - **Peer shuffle** and normalized keepalive, limited WebSocket payload size.

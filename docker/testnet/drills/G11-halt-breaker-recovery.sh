@@ -22,6 +22,10 @@ trap 'docker start ${VICTIMS[*]} >/dev/null 2>&1 || true' EXIT
 
 log "Waiting for halt breaker to fire (up to 60s)..."
 deadline=$((SECONDS + 60))
+# Seeded from the start height: with `set -u` an unbound `current` after the
+# loop aborted on a slow docker call made the drill fail with a shell error
+# instead of reporting the real condition.
+current=$start_height
 while [ $SECONDS -lt $deadline ]; do
     sleep 2
     current=$(get_height)

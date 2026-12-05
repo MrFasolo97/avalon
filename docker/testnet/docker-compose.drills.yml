@@ -67,6 +67,10 @@ services:
     environment:
       - CONFIG_OVERLAY=/avalon/config/testnet-keys/drills-overlay.json
       - P2P_MSG_RATE_MAX=1000
+      # Drill-only: a node that lands on a losing fork must be able to
+      # rejoin (G12 resumes on a minority node). The base testnet and
+      # mainnet leave this off; see doc/ for the leader caveat.
+      - AUTO_ROLLBACK=1
 
   miner2:
     container_name: avalon-drills-miner2
@@ -80,6 +84,10 @@ services:
     environment:
       - CONFIG_OVERLAY=/avalon/config/testnet-keys/drills-overlay.json
       - P2P_MSG_RATE_MAX=1000
+      # Drill-only: a node that lands on a losing fork must be able to
+      # rejoin (G12 resumes on a minority node). The base testnet and
+      # mainnet leave this off; see doc/ for the leader caveat.
+      - AUTO_ROLLBACK=1
 
   miner3:
     container_name: avalon-drills-miner3
@@ -93,6 +101,10 @@ services:
     environment:
       - CONFIG_OVERLAY=/avalon/config/testnet-keys/drills-overlay.json
       - P2P_MSG_RATE_MAX=1000
+      # Drill-only: a node that lands on a losing fork must be able to
+      # rejoin (G12 resumes on a minority node). The base testnet and
+      # mainnet leave this off; see doc/ for the leader caveat.
+      - AUTO_ROLLBACK=1
 
   miner4:
     build:
@@ -117,6 +129,10 @@ services:
     environment:
       - CONFIG_OVERLAY=/avalon/config/testnet-keys/drills-overlay.json
       - P2P_MSG_RATE_MAX=1000
+      # Drill-only: a node that lands on a losing fork must be able to
+      # rejoin (G12 resumes on a minority node). The base testnet and
+      # mainnet leave this off; see doc/ for the leader caveat.
+      - AUTO_ROLLBACK=1
       - HTTP_PORT=3001
       - HTTP_HOST=0.0.0.0
       - P2P_PORT=6001
@@ -162,6 +178,10 @@ services:
     environment:
       - CONFIG_OVERLAY=/avalon/config/testnet-keys/drills-overlay.json
       - P2P_MSG_RATE_MAX=1000
+      # Drill-only: a node that lands on a losing fork must be able to
+      # rejoin (G12 resumes on a minority node). The base testnet and
+      # mainnet leave this off; see doc/ for the leader caveat.
+      - AUTO_ROLLBACK=1
       - HTTP_PORT=3001
       - HTTP_HOST=0.0.0.0
       - P2P_PORT=6001

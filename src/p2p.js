@@ -16,6 +16,13 @@ const max_recover_attempts = 25
 // the real head and asks again. Generous enough for a slow/rate-limited peer,
 // short enough that a lost reply does not strand the node behind for good.
 const RECOVER_BLOCK_TIMEOUT = 15000
+// R17: how far ahead of our head an unsolicited NEW_BLOCK may be. consensus.round()
+// only ever accepts head+1, but a short burst can arrive before we apply the
+// previous block, so allow a narrow window — never an arbitrary `_id`.
+const MAX_PROPOSAL_WINDOW = 16
+// Bounded dedupe set: each relayed block hash is remembered so a re-delivery is
+// not amplified. Map keeps insertion order, so the oldest entry is evicted first.
+const MAX_RELAYED_HASHES = 2048
 // per-socket throttle for the message types that trigger expensive local work
 // (block revalidation, disk reads, consensus rounds)
 const msg_rate_window = 1000
@@ -81,6 +88,9 @@ let p2p = {
     // In-flight QUERY_BLOCK: {height, at}. Lets recover() notice a reply that
     // never arrived instead of silently advancing past a missing block.
     recoverRequest: null,
+    // R17: hashes already relayed (bounded LRU-ish set), so a block received
+    // from several peers is forwarded at most once.
+    relayedBlocks: null,
     lastDivergenceHeight: null,
     nodeId: null,
     // Highest height for which we hold a candidate block (finalised head or
@@ -464,43 +474,7 @@ let p2p = {
                 break
 
             case MessageType.NEW_BLOCK:
-                // we received a new block we didn't request from a peer
-                // we save the head_block of our peers
-                // and we forward the message to consensus if we are not replaying
-                if (!message.d) return
-                let block = message.d
-
-                let socket = p2p.sockets[p2p.sockets.indexOf(ws)]
-                if (!socket || !socket.node_status) return
-                p2p.sockets[p2p.sockets.indexOf(ws)].node_status.head_block = block._id
-                p2p.sockets[p2p.sockets.indexOf(ws)].node_status.head_block_hash = block.hash
-                p2p.sockets[p2p.sockets.indexOf(ws)].node_status.previous_block_hash = block.phash
-
-                // track which peer sent this block for failure banning
-                if (block.hash)
-                    p2p.blockSenders[block.hash] = { ws, ts: Date.now() }
-
-                if (p2p.recovering) return
-
-                // Relay the proposal to peers we know are BEHIND this height.
-                // NEW_BLOCK used to be handled locally only, which assumes every
-                // node is directly connected to the producer. In a star topology
-                // (the drill testnet connects each node only to the bootstrap)
-                // the nodes on the other side of the hub never receive the block:
-                // they hold zero candidates, so they never precommit it and the
-                // height stalls with a single proposer — the chain halts at the
-                // first height a non-hub node is scheduled to produce. Relaying
-                // only to peers below `block._id` keeps a mesh from amplifying
-                // (nodes that already have the block are skipped), and
-                // consensus.round() dedupes by hash so a relay loop terminates.
-                for (let s = 0; s < p2p.sockets.length; s++) {
-                    if (p2p.sockets[s] === ws) continue
-                    if (p2p.sockets[s].node_status
-                    && p2p.sockets[s].node_status.head_block >= block._id) continue
-                    p2p.sendJSON(p2p.sockets[s], message)
-                }
-
-                consensus.round(0, block)
+                p2p.handleNewBlock(ws, message)
                 break
                 
             case MessageType.NEW_TX:
@@ -861,6 +835,124 @@ let p2p = {
     broadcast: (d) => p2p.sockets.forEach(ws => p2p.sendJSON(ws, d)),
     broadcastBlock: (block) => {
         p2p.broadcast({t:4,d:block})
+    },
+    // Relay a proposal to peers we know are BEHIND this height.
+    //
+    // NEW_BLOCK used to be handled locally only, which assumes every node is
+    // directly connected to the producer. In a star topology (the drill testnet
+    // connects each node only to the bootstrap) the nodes on the other side of
+    // the hub never receive the block: they hold zero candidates, so they never
+    // precommit it and the height stalls with a single proposer — the chain halts
+    // at the first height a non-hub node is scheduled to produce. Relaying only
+    // to peers below `block._id` keeps a mesh from amplifying (nodes that already
+    // have the block are skipped).
+    relayBlock: (ws, message, block) => {
+        for (let s = 0; s < p2p.sockets.length; s++) {
+            if (p2p.sockets[s] === ws) continue
+            if (p2p.sockets[s].node_status
+            && p2p.sockets[s].node_status.head_block >= block._id) continue
+            p2p.sendJSON(p2p.sockets[s], message)
+        }
+    },
+    // Remember a block hash we relayed, so a re-delivery is not amplified.
+    // Bounded (Map keeps insertion order, oldest evicted first).
+    markBlockRelayed: (hash) => {
+        if (typeof hash !== 'string' || !hash) return
+        if (!p2p.relayedBlocks) p2p.relayedBlocks = new Map()
+        if (p2p.relayedBlocks.has(hash)) return
+        p2p.relayedBlocks.set(hash, Date.now())
+        while (p2p.relayedBlocks.size > MAX_RELAYED_HASHES) {
+            const oldest = p2p.relayedBlocks.keys().next().value
+            p2p.relayedBlocks.delete(oldest)
+        }
+    },
+    alreadyRelayed: (hash) => !!(p2p.relayedBlocks && p2p.relayedBlocks.has(hash)),
+    // Handle an unsolicited NEW_BLOCK.
+    //
+    // SECURITY (R17): a peer must not be able to make this node relay, or record
+    // a head height, for a block nobody validated. The old handler relayed every
+    // message to all peers whose head was below `block._id` and stored
+    // `block._id` into node_status BEFORE any check, so one malicious peer could
+    // send a block with _id 10^12 (or garbage) and saturate the 40 msg/s per-node
+    // rate limit between honest nodes, causing them to disconnect each other.
+    //
+    // Now: cheap structural checks, then the height window, then the signature,
+    // then the leader, then dedupe — and only AFTER all of that do we touch
+    // node_status and relay.
+    handleNewBlock: (ws, message) => {
+        if (!message.d) return
+        const block = message.d
+        const socket = p2p.sockets[p2p.sockets.indexOf(ws)]
+        if (!socket || !socket.node_status) return
+
+        const head = chain.getLatestBlock()
+        if (!head || !Number.isInteger(head._id)) return
+
+        // 1. Structure: hash must exist and be usable everywhere downstream.
+        if (!block.hash || typeof block.hash !== 'string') return
+        if (!Number.isInteger(block._id)) return
+
+        // 2. Height window. A proposal is only meaningful for the next height or
+        //    a short range above it (a burst can arrive before we apply the
+        //    previous one). Anything else cannot be validated against our chain,
+        //    so it must not move a peer's advertised head — that is what made a
+        //    forged _id poison recover().
+        if (block._id <= head._id) return
+        if (block._id > head._id + MAX_PROPOSAL_WINDOW) return
+
+        // 3. Signature. Cheap enough (one ecdsaVerify against the miner's key in
+        //    the in-memory schedule) to run before relaying, and it is the check
+        //    that makes a forged proposal useless. The full hash+account check
+        //    still runs in consensus.round()/isValidNewBlock; this is the cheap
+        //    gate that decides whether the message may leave this node at all.
+        if (!block.signature || typeof block.signature !== 'string') return
+        if (!p2p.verifyBlockSignature(block)) return
+
+        // 4. The miner must be scheduled for THAT height. Without this a peer can
+        //    get us to relay a well-signed block from a node that has no turn.
+        const ladder = chain.leaderLadder(block._id)
+        if (ladder.indexOf(block.miner) === -1) return
+
+        // 5. Dedupe: each hash is relayed at most once, whatever the peer count.
+        if (p2p.alreadyRelayed(block.hash)) return
+        p2p.markBlockRelayed(block.hash)
+
+        // Validated: it is safe to record what this peer claims and to relay.
+        socket.node_status.head_block = block._id
+        socket.node_status.head_block_hash = block.hash
+        socket.node_status.previous_block_hash = block.phash
+        p2p.blockSenders[block.hash] = { ws, ts: Date.now() }
+
+        if (p2p.recovering) return
+
+        p2p.relayBlock(ws, message, block)
+        consensus.round(0, block)
+    },
+    // Verify a block signature against the miner's leader key (from the in-memory
+    // epoch schedule). Returns false on any malformed input instead of throwing.
+    // This is the cheap pre-relay gate; consensus.round() still runs the full
+    // hash + account-authority validation before the block is accepted.
+    verifyBlockSignature: (block) => {
+        try {
+            if (!block || !block.hash || !block.signature || !block.miner) return false
+            if (typeof block.hash !== 'string' || typeof block.signature !== 'string') return false
+            const pub = p2p.leaderKeyOf(block.miner)
+            if (!pub) return false
+            return !!secp256k1.ecdsaVerify(
+                bs58.decode(block.signature),
+                Buffer.from(block.hash, 'hex'),
+                bs58.decode(pub))
+        } catch (e) {
+            return false
+        }
+    },
+    // Published leader key for an account name from the local schedule, or null.
+    leaderKeyOf: (name) => {
+        const shuffle = chain.schedule && chain.schedule.shuffle
+        if (!Array.isArray(shuffle)) return null
+        for (let i = 0; i < shuffle.length; i++)
+            if (shuffle[i] && shuffle[i].name === name) return shuffle[i].pub_leader || null
+        return null
     },
     // F8 automatic recovery: when the local branch is detected as divergent,
     // compare verifiable vote proofs and roll back to the common ancestor only

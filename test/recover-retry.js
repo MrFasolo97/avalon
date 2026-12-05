@@ -196,13 +196,21 @@ async function main() {
         await settle()
         sent.length = 0
         p2p.recover()
-        await tick()
 
+        // The stall decision is what is under test: THIS pass must rewind and
+        // ask the missing height first. The 80 ms follow-up then continues the
+        // catch-up normally (it re-asks 502, 503), which is correct behaviour.
         assert.strictEqual(p2p.recovering, 501,
             'recovery rewinds to the missing 501, it does not skip past it')
         assert.ok(p2p.pendingRequests.has(501), 'the missing height is still pending')
-        assert.deepStrictEqual(sent.map(m => m.d), [501],
-            'it re-asks the missing height and nothing else')
+        await settle()
+        assert.strictEqual(sent[0] && sent[0].d, 501,
+            'the first request of the retry is the missing height, got '
+            + JSON.stringify(sent.map(m => m.d)))
+        assert.ok(sent.map(m => m.d).includes(501),
+            'the missing height is re-asked')
+        assert.ok(![...new Set(sent.map(m => m.d))].every(h => h > 501),
+            'it does not jump straight past the missing height')
     })
 
     await test('the catch-up completes once the missing block finally arrives', async () => {

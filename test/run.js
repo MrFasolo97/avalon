@@ -44,6 +44,7 @@ const tests = [
     'state-snapshot.js',
     'p2p-rollback-integration.js',
     'recover-retry.js',
+    'rollback-checkpoint-gap.js',
     'new-block-relay.js',
     'rollback-rebuild-bson.js',
     'rollback-rebuild-mongo.js',

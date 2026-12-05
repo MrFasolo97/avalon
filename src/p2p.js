@@ -1147,36 +1147,54 @@ let p2p = {
             // the orphaned tail is still in the block store until truncation.
             rebuildState: (endHeight) => new Promise((rs, rj) => {
                 const ancestor = Number.isInteger(endHeight) ? endHeight : decision.ancestor
-                const from = Number.isInteger(snapshotHeight)
-                    ? Math.min(snapshotHeight + 1, ancestor + 1)
-                    : ancestor + 1
-                const invoke = () => chain.rebuildState(from, ancestor, (e, builtTo) => {
-                    if (e) return rj(e)
-                    // R5: keep the persisted jail checkpoint in step with the
-                    // rebuilt state. The snapshot restored a checkpoint at
-                    // `snapshotHeight`; the replay above folded the canonical
-                    // tail up to `ancestor` into leaderHealth.leaders, so the
-                    // checkpoint must advance to that height before the swap.
-                    const cpHeight = Number.isInteger(builtTo) ? builtTo : ancestor
-                    // R13: bind the advanced checkpoint to the canonical block's
-                    // LOCAL hash, never to memory state from the orphaned tail.
-                    const persistCheckpointAtAncestor = () => new Promise((resolve) => {
-                        chain.readBlockHashAt(cpHeight, (e, hash) => {
-                            if (e || !hash)
-                                logr.warn('jail checkpoint not advanced at #' + cpHeight
-                                    + ': local block hash unavailable')
-                            else
-                                leaderHealth.persistCheckpoint(cpHeight, hash).catch(() => {})
-                            resolve()
+                const invoke = (restoredFrom) => {
+                    // R15: the replay must start at the OLDEST state we actually
+                    // restored. The snapshot gives one anchor, but the jail
+                    // checkpoint it carries can be older (persistCheckpoint is
+                    // best-effort and a snapshot can capture a checkpoint that
+                    // lags it). Starting at the snapshot height in that case
+                    // skips every block between checkpoint+1 and snapshotHeight,
+                    // so the jail/health fold would be missing those streaks,
+                    // missed turns and backoff levels — a consensus fork the
+                    // moment a leader is jailed. Take the minimum of both.
+                    const anchor = [snapshotHeight, restoredFrom]
+                        .filter(h => Number.isInteger(h))
+                    const base = anchor.length ? Math.min(...anchor) : null
+                    const from = Number.isInteger(base)
+                        ? Math.min(base + 1, ancestor + 1)
+                        : ancestor + 1
+                    if (!Number.isInteger(base) || restoredFrom === null || base < restoredFrom)
+                        logr.debug('rollback replay base: ' + (base === null ? 'ancestor' : base)
+                            + ' (snapshot ' + snapshotHeight + ', checkpoint '
+                            + (restoredFrom === null ? 'none' : restoredFrom) + ')')
+                    chain.rebuildState(from, ancestor, (e, builtTo) => {
+                        if (e) return rj(e)
+                        // R5: keep the persisted jail checkpoint in step with the
+                        // rebuilt state. The snapshot restored a checkpoint at
+                        // `restoredFrom`; the replay above folded the canonical
+                        // tail up to `ancestor` into leaderHealth.leaders, so the
+                        // checkpoint must advance to that height before the swap.
+                        const cpHeight = Number.isInteger(builtTo) ? builtTo : ancestor
+                        // R13: bind the advanced checkpoint to the canonical block's
+                        // LOCAL hash, never to memory state from the orphaned tail.
+                        const persistCheckpointAtAncestor = () => new Promise((resolve) => {
+                            chain.readBlockHashAt(cpHeight, (e, hash) => {
+                                if (e || !hash)
+                                    logr.warn('jail checkpoint not advanced at #' + cpHeight
+                                        + ': local block hash unavailable')
+                                else
+                                    leaderHealth.persistCheckpoint(cpHeight, hash).catch(() => {})
+                                resolve()
+                            })
                         })
+                        Promise.all([
+                            persistCheckpointAtAncestor(),
+                            cache.warmup ? cache.warmup('accounts', parseInt(process.env.WARMUP_ACCOUNTS)) : null,
+                            cache.warmup ? cache.warmup('contents', parseInt(process.env.WARMUP_CONTENTS)) : null,
+                            cache.warmupLeaders ? cache.warmupLeaders() : null
+                        ]).then(() => rs(builtTo), rj)
                     })
-                    Promise.all([
-                        persistCheckpointAtAncestor(),
-                        cache.warmup ? cache.warmup('accounts', parseInt(process.env.WARMUP_ACCOUNTS)) : null,
-                        cache.warmup ? cache.warmup('contents', parseInt(process.env.WARMUP_CONTENTS)) : null,
-                        cache.warmupLeaders ? cache.warmupLeaders() : null
-                    ]).then(() => rs(builtTo), rj)
-                })
+                }
                 // R5: restore jail state from the checkpoint carried by the
                 // snapshot BEFORE replaying the tail, otherwise the fold would
                 // start from empty leaders and lose all pre-snapshot jail
@@ -1185,25 +1203,29 @@ let p2p = {
                 leaderHealth.loadCheckpoint().then(cp => {
                     const cpHeight = cp && Number.isInteger(cp.lastProcessedHeight)
                         ? cp.lastProcessedHeight : null
-                    const applyCheckpoint = (localHash) => {
+                    const applyCheckpoint = (localHash, restoredFrom) => {
                         if (cpHeight === null || cpHeight > ancestor) {
                             logr.warn('jail checkpoint discarded during rollback: height '
                                 + cpHeight + ' is missing or above ancestor ' + ancestor)
                             leaderHealth.leaders = {}
-                        } else
-                            // R13: restore() verifies the hash against the
-                            // canonical local block and logs/empties on failure.
-                            leaderHealth.restore(cp, localHash)
-                        if (from > 0 && blocks.isOpen && blocks.fd && blocks.fillInMemoryBlocks)
-                            try { blocks.fillInMemoryBlocks(from) } catch (e) { return rj(e) }
-                        if (from > 0 && !blocks.isOpen && mongo.fillInMemoryBlocks)
-                            mongo.fillInMemoryBlocks(invoke, from)
-                        else invoke()
+                            restoredFrom = null
+                        }
+                        const start = Number.isInteger(restoredFrom) ? restoredFrom : snapshotHeight
+                        if (Number.isInteger(start) && start > 0
+                        && blocks.isOpen && blocks.fd && blocks.fillInMemoryBlocks)
+                            try { blocks.fillInMemoryBlocks(start + 1) } catch (e) { return rj(e) }
+                        if (Number.isInteger(start) && start > 0
+                        && !blocks.isOpen && mongo.fillInMemoryBlocks)
+                            mongo.fillInMemoryBlocks(() => invoke(restoredFrom), start + 1)
+                        else invoke(restoredFrom)
                     }
-                    if (cpHeight === null || cpHeight > ancestor) return applyCheckpoint(null)
+                    if (cpHeight === null || cpHeight > ancestor) return applyCheckpoint(null, null)
                     chain.readBlockHashAt(cpHeight, (e, localHash) => {
                         if (e) return rj(e)
-                        applyCheckpoint(localHash)
+                        // restore() returns the height it accepted, or null when
+                        // it had to discard the checkpoint.
+                        const restored = leaderHealth.restore(cp, localHash)
+                        applyCheckpoint(localHash, restored)
                     })
                 }).catch(rj)
             }),

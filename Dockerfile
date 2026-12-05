@@ -29,7 +29,12 @@ ENV DB_NAME=avalon
 ENV NODE_OWNER="default user"
 ENV NODE_OWNER_PUB="Invalid Key"
 ENV NODE_OWNER_PRIV="Invalid Key"
-ENV PEERS=ws://api.avalon.wtf:6001,ws://avalon.nannal.com:6001,ws://82.66.109.22:6001
+# Default seed peer for the new_net chain (doc/new-net.md). The old
+# api.avalon.wtf / avalon.nannal.com / 82.66.109.22 hosts serve the legacy
+# mainnet chain: a node pointed at them answers "Different chain id" and drops
+# the connection, so an image built from this branch could never bootstrap.
+# Override PEERS at run time to add or replace seeds.
+ENV PEERS=ws://dtube.fso.ovh:6003
 
 USER node
 

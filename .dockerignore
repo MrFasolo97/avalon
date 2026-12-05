@@ -24,7 +24,12 @@ apidoc/
 opencode.bash
 /start.sh
 
-# Local environment and operator secrets
+# Local environment and operator secrets. `.env` in the ROOT only was not
+# enough: a `.env` (or `.env.local`, `.env.production`, ...) inside any
+# subdirectory — docker/, scripts/, doc/ — landed in the build context and in
+# the image. Match at every level.
+**/.env
+**/.env.*
 .env
 .env.*
 keys-local/

@@ -176,19 +176,22 @@ let chain = {
                 cb(true, newBlock); return
             }
 
-            // One self-mined candidate per height, but only briefly. `prepareBlock()`
-            // gives every attempt a fresh timestamp (hence a new hash), so a leader
-            // that cannot finalise (stalled/partitioned chain) used to mint a new
+            // One self-mined candidate per height, replaced only after it has had
+            // a full block time to gather votes. `prepareBlock()` gives every
+            // attempt a fresh timestamp (hence a new hash), so a leader that
+            // cannot finalise (stalled/partitioned chain) used to mint a new
             // candidate on every worker tick: 133 possBlocks at one height, each
             // re-broadcast, none reaching the COMMIT quorum.
             //
             // The cap must EXPIRE, though: after a halt the leader has to propose
-            // again or the chain can never recover. A stale self proposal whose
-            // predecessor/quorum never formed is replaced once it is older than
-            // one block time, so the hot loop is bounded while recovery still
-            // works (G12: kill 3 leaders, restart them, chain must resume).
+            // again or the chain can never recover (G12). But the age of a
+            // proposal is measured against ours AND we must compare with a
+            // margin: the worker ticks exactly every `blockTime`, so a bare
+            // `age < blockTime` is false on every tick (the candidate is always
+            // ~3000 ms old) and the "cap" replaced the candidate forever. Keep
+            // the candidate for two block times before replacing it.
             const ownHeight = newBlock._id
-            const staleAfter = config.blockTime
+            const staleAfter = 2 * config.blockTime
             const own = consensus.possBlocks.find(function(pb) {
                 return pb && pb.block && pb.block._id === ownHeight
                     && pb.block.miner === process.env.NODE_OWNER

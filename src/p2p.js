@@ -85,9 +85,12 @@ let p2p = {
     recoveredBlocks: [],
     recovering: false,
     recoverAttempt: 0,
-    // In-flight QUERY_BLOCK: {height, at}. Lets recover() notice a reply that
-    // never arrived instead of silently advancing past a missing block.
-    recoverRequest: null,
+    // R18: send time of every QUERY_BLOCK still awaiting a reply, keyed by
+    // height. A single "last request" slot loses the stall of an earlier height:
+    // recover() asks for head+1 every 80 ms, and if head+1 is dropped while
+    // head+2/head+3 arrive, those replies cleared the slot, so the timeout never
+    // fired and the blocks sat in recoveredBlocks forever.
+    pendingRequests: null,
     // R17: hashes already relayed (bounded LRU-ish set), so a block received
     // from several peers is forwarded at most once.
     relayedBlocks: null,
@@ -455,10 +458,10 @@ let p2p = {
             case MessageType.BLOCK:
                 // a peer sends us a block we requested with QUERY_BLOCK
                 if (!message.d._id || !p2p.recoveringBlocks.includes(message.d._id)) return
-                // The reply for the in-flight request arrived: clear it so the
-                // stall detector above does not rewind a healthy recovery.
-                if (p2p.recoverRequest && p2p.recoverRequest.height === message.d._id)
-                    p2p.recoverRequest = null
+                // R18: clear the timestamp for THIS height only. Clearing a
+                // single shared slot here is what masked the stall of an earlier
+                // height whenever a later reply arrived.
+                p2p.clearPendingRequest(message.d._id)
                 for (let i = 0; i < p2p.recoveringBlocks.length; i++)
                     if (p2p.recoveringBlocks[i] === message.d._id) {
                         p2p.recoveringBlocks.splice(i, 1)
@@ -635,25 +638,26 @@ let p2p = {
             events.emit('recover-start', 'info', { head: p2p.recovering })
         }
 
-        // A request that never gets a BLOCK reply must be RETRIED, not skipped.
-        // `recovering` used to advance to `next` the moment the request was
-        // SENT; if the reply was lost (slow/rate-limited socket, peer restarting,
-        // dropped packet) the cursor ran ahead of the head and every later
-        // request asked for a height whose predecessor was still missing. Those
-        // blocks piled up in `recoveredBlocks` and were never applied, so the
-        // node stayed behind forever (observed as miner 2 at 501 while the rest
-        // of the network was at 503). Rewind to the real head and ask again.
+        // R18: a request that never gets a BLOCK reply must be RETRIED, not
+        // skipped. `recovering` advances to `next` when the request is SENT; if
+        // the reply for head+1 is lost while head+2/head+3 arrive, the cursor
+        // runs ahead of the head and every later request asks for a height whose
+        // predecessor is still missing. Those blocks pile up in recoveredBlocks
+        // and are never applied, so the node stays behind for good (observed as
+        // miner 2 at 501 while the rest of the network was at 503).
+        //
+        // The timeout therefore looks at EVERY pending height, not just the last
+        // one sent: the oldest unanswered request is the real stall.
         const head = chain.getLatestBlock()._id
-        if (p2p.recoverRequest && p2p.recoverRequest.height > head
-        && Date.now() - p2p.recoverRequest.at > RECOVER_BLOCK_TIMEOUT) {
-            const stuckAt = p2p.recoverRequest.height
-            p2p.recoverRequest = null
+        const stalledAt = p2p.oldestStalledRequest(head, RECOVER_BLOCK_TIMEOUT)
+        if (stalledAt !== null) {
+            p2p.clearPendingRequest(stalledAt)
             for (let i = 0; i < p2p.recoveringBlocks.length; i++)
-                if (p2p.recoveringBlocks[i] === stuckAt) {
+                if (p2p.recoveringBlocks[i] === stalledAt) {
                     p2p.recoveringBlocks.splice(i, 1)
                     break
                 }
-            logr.warn('Recovery stalled at block #' + stuckAt + ' (head ' + head
+            logr.warn('Recovery stalled at block #' + stalledAt + ' (head ' + head
                 + '): no reply, retrying from the head')
             p2p.recovering = head
         }
@@ -673,7 +677,7 @@ let p2p = {
                 chain.markCatchUp()
             }
             p2p.recovering = false
-            p2p.recoverRequest = null
+            p2p.pendingRequests = null
             return
         }
 
@@ -684,9 +688,9 @@ let p2p = {
             p2p._recoverTicking = true
             const next = p2p.recovering + 1
             p2p.recovering = next
-            // Track the in-flight height so a lost reply is detected above.
-            if (!p2p.recoverRequest || p2p.recoverRequest.height !== next)
-                p2p.recoverRequest = { height: next, at: Date.now() }
+            // R18: track the send time PER HEIGHT, so a reply that never comes
+            // for one height is not masked by replies for the next ones.
+            p2p.markPendingRequest(next)
             // Space requests to avoid tripping the per-socket rate limit
             champions.forEach((ch, idx) => {
                 setTimeout(() => {
@@ -703,14 +707,41 @@ let p2p = {
             }, 80)
         }
     },
+    // R18: one entry per height still awaiting a BLOCK reply.
+    markPendingRequest: (height) => {
+        if (!p2p.pendingRequests) p2p.pendingRequests = new Map()
+        if (!p2p.pendingRequests.has(height))
+            p2p.pendingRequests.set(height, Date.now())
+    },
+    clearPendingRequest: (height) => {
+        if (p2p.pendingRequests) p2p.pendingRequests.delete(height)
+    },
+    // The oldest still-missing height above the local head whose request has
+    // aged past `timeout`, or null when nothing is stalled. Heights at or below
+    // the head are already applied, so they are not a stall any more.
+    oldestStalledRequest: (head, timeout) => {
+        if (!p2p.pendingRequests || p2p.pendingRequests.size === 0) return null
+        let oldest = null
+        let oldestAt = Infinity
+        for (const [height, sentAt] of p2p.pendingRequests) {
+            if (height <= head) continue
+            if (sentAt < oldestAt) {
+                oldestAt = sentAt
+                oldest = height
+            }
+        }
+        if (oldest === null) return null
+        if (Date.now() - oldestAt <= timeout) return null
+        return oldest
+    },
     refresh: (force = false) => {
         // A recovery that is merely slow still owns the catch-up; but one that
-        // has stalled (an in-flight request older than RECOVER_BLOCK_TIMEOUT)
+        // has stalled (ANY pending request older than RECOVER_BLOCK_TIMEOUT)
         // must NOT block this watchdog, otherwise a single lost reply keeps the
         // node behind forever. recover() itself now rewinds in that case; this
         // only lets the watchdog kick it again.
-        const recoveryStalled = p2p.recoverRequest
-            && Date.now() - p2p.recoverRequest.at > RECOVER_BLOCK_TIMEOUT
+        const recoveryStalled = p2p.oldestStalledRequest(
+            chain.getLatestBlock()._id, RECOVER_BLOCK_TIMEOUT) !== null
         if (p2p.recovering && !force && !recoveryStalled) return
         const head = chain.getLatestBlock()._id
         if (p2p.lastRefreshHead !== head) {
@@ -776,7 +807,7 @@ let p2p = {
             p2p.recovering = false
             p2p.recoveringBlocks = []
             p2p.recoveredBlocks = {}
-            p2p.recoverRequest = null
+            p2p.pendingRequests = null
         }
     },
     recordBlockFailure: (blockHash) => {
@@ -1289,7 +1320,7 @@ let p2p = {
                     events.emit('recover-giveup', 'error', { block: newBlock._id, attempts: p2p.recoverAttempt })
                     p2p.recovering = false
                     p2p.recoverAttempt = 0
-                    p2p.recoverRequest = null
+                    p2p.pendingRequests = null
                     // A giveup must not be permanent: a halted node that later
                     // regains a healthy peer set (leaders restarted, quorum
                     // restored) has to keep trying. Re-arm a bounded retry so the

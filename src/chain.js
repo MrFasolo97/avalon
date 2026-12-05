@@ -383,7 +383,8 @@ let chain = {
             // Drop stale entries: if it was ever going to validate it would have
             // done so quickly after its timestamp (pendingBlockMaxMs, plan §5.4).
             if (item.added + (config.pendingBlockMaxMs || 30000) < now) {
-                logr.debug('Dropping stale pending block ' + item.block._id + '#' + item.block.hash.substr(0, 8))
+                logr.debug('Dropping stale pending block ' + item.block._id + '#'
+                    + String(item.block.hash || '??').substr(0, 8))
                 continue
             }
             // If still too far in the future, keep it.
@@ -396,7 +397,11 @@ let chain = {
                 if (isValid && item.block._id === chain.getLatestBlock()._id + 1 && p2p && p2p.addRecursive)
                     p2p.addRecursive(item.block)
                 else if (!isValid)
-                    logr.debug('Pending block ' + item.block._id + '#' + item.block.hash.substr(0, 8) + ' still invalid')
+                    // Guard the hash: a queued block can be malformed (a peer
+                    // relayed a partial one), and `.substr` on undefined killed
+                    // the node here — same class as the FF-resolver crash.
+                    logr.debug('Pending block ' + item.block._id + '#'
+                        + String(item.block.hash || '??').substr(0, 8) + ' still invalid')
             })
         }
         chain.pendingBlocks = kept

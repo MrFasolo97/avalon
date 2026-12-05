@@ -176,41 +176,42 @@ let chain = {
                 cb(true, newBlock); return
             }
 
-            // One self-mined candidate per height, replaced only after it has had
-            // a full block time to gather votes. `prepareBlock()` gives every
-            // attempt a fresh timestamp (hence a new hash), so a leader that
-            // cannot finalise (stalled/partitioned chain) used to mint a new
-            // candidate on every worker tick: 133 possBlocks at one height, each
-            // re-broadcast, none reaching the COMMIT quorum.
+            // One self-mined candidate per height. `prepareBlock()` gives every
+            // attempt a fresh timestamp (hence a hash), so a leader that cannot
+            // finalise minted a new candidate on every worker tick: possBlocks
+            // filled with colliding candidates of one miner, `isBestCandidate()`
+            // ranked by timestamp picked the OLDEST (fewest votes), and the
+            // height stalled waiting for a quorum that candidate could never get.
             //
-            // The cap must EXPIRE, though: after a halt the leader has to propose
-            // again or the chain can never recover (G12). But the age of a
-            // proposal is measured against ours AND we must compare with a
-            // margin: the worker ticks exactly every `blockTime`, so a bare
-            // `age < blockTime` is false on every tick (the candidate is always
-            // ~3000 ms old) and the "cap" replaced the candidate forever. Keep
-            // the candidate for two block times before replacing it.
+            // The replacement rule is STATE-based, not clock-based: a stale time
+            // bound cannot work here because the worker ticks exactly every
+            // blockTime, so any `age < k*blockTime` is either always true on the
+            // first tick (never replaces) or always false (replaces every tick —
+            // the bug both earlier versions had). Replace the previous proposal
+            // only when NOBODY voted for it: once it has even one vote it is a
+            // real candidate the network may still finalise, and dropping it
+            // would discard the only block with a chance of reaching quorum.
             const ownHeight = newBlock._id
-            const staleAfter = 2 * config.blockTime
             const own = consensus.possBlocks.find(function(pb) {
                 return pb && pb.block && pb.block._id === ownHeight
                     && pb.block.miner === process.env.NODE_OWNER
             })
             if (own) {
-                const age = Date.now() - (own.block.timestamp || 0)
-                if (age < staleAfter) {
+                let votes = 0
+                for (let r = 0; r < config.consensusRounds; r++)
+                    if (own[r] && own[r].length) votes += own[r].length
+                if (votes > 0) {
                     logr.debug('mineBlock: own candidate for ' + ownHeight
-                        + ' proposed ' + age + 'ms ago; not mining another yet')
+                        + ' already has ' + votes + ' vote(s); not proposing another')
                     cb(null, newBlock)
                     return
                 }
-                // Replace the stale self candidate with the fresh one.
+                // Nobody voted for it: replacing it cannot lose a live quorum.
                 consensus.possBlocks = consensus.possBlocks.filter(function(pb) {
                     return !(pb && pb.block && pb.block._id === ownHeight
                         && pb.block.miner === process.env.NODE_OWNER)
                 })
-                logr.debug('mineBlock: replacing stale own candidate for '
-                    + ownHeight + ' (age ' + age + 'ms)')
+                logr.debug('mineBlock: replacing unvoted own candidate for ' + ownHeight)
             }
 
             // at this point transactions in the pool seem all validated

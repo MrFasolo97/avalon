@@ -16,10 +16,9 @@ const max_recover_attempts = 25
 // the real head and asks again. Generous enough for a slow/rate-limited peer,
 // short enough that a lost reply does not strand the node behind for good.
 const RECOVER_BLOCK_TIMEOUT = 15000
-// R17: how far ahead of our head an unsolicited NEW_BLOCK may be. consensus.round()
-// only ever accepts head+1, but a short burst can arrive before we apply the
-// previous block, so allow a narrow window — never an arbitrary `_id`.
-const MAX_PROPOSAL_WINDOW = 16
+// R19: unsolicited NEW_BLOCKs are accepted only for head+1 (see handleNewBlock);
+// the old head+16 window is gone. Anything further ahead simply arrives again as
+// head+1 once we apply the intermediate blocks.
 // Bounded dedupe set: each relayed block hash is remembered so a re-delivery is
 // not amplified. Map keeps insertion order, so the oldest entry is evicted first.
 const MAX_RELAYED_HASHES = 2048
@@ -907,9 +906,9 @@ let p2p = {
     // send a block with _id 10^12 (or garbage) and saturate the 40 msg/s per-node
     // rate limit between honest nodes, causing them to disconnect each other.
     //
-    // Now: cheap structural checks, then the height window, then the signature,
-    // then the leader, then dedupe — and only AFTER all of that do we touch
-    // node_status and relay.
+    // Now: structure, exact height (head+1), signature, scheduled miner, then the
+    // body-vs-hash check — and only AFTER all of that do we touch node_status and
+    // relay. The relay dedupe never gates consensus.round() (R19).
     handleNewBlock: (ws, message) => {
         if (!message.d) return
         const block = message.d
@@ -923,13 +922,17 @@ let p2p = {
         if (!block.hash || typeof block.hash !== 'string') return
         if (!Number.isInteger(block._id)) return
 
-        // 2. Height window. A proposal is only meaningful for the next height or
-        //    a short range above it (a burst can arrive before we apply the
-        //    previous one). Anything else cannot be validated against our chain,
-        //    so it must not move a peer's advertised head — that is what made a
-        //    forged _id poison recover().
-        if (block._id <= head._id) return
-        if (block._id > head._id + MAX_PROPOSAL_WINDOW) return
+        // 2. Height: exactly the next height. A proposal is only meaningful for
+        //    head+1 — only that block can be validated against our chain.
+        //
+        //    R19: the old window (head+1 .. head+16) was both wrong and
+        //    dangerous. Wrong because `leaderLadder()` only knows the current
+        //    epoch's schedule, so a leader check at head+9 was meaningless.
+        //    Dangerous because a block accepted "ahead" was recorded in
+        //    node_status and in the relay dedupe, then sat unapplied: when the
+        //    node caught up, the genuine re-delivery was dropped as already seen.
+        //    Anything further ahead simply arrives again as head+1 later.
+        if (block._id !== head._id + 1) return
 
         // 3. Signature. Cheap enough (one ecdsaVerify against the miner's key in
         //    the in-memory schedule) to run before relaying, and it is the check
@@ -944,20 +947,57 @@ let p2p = {
         const ladder = chain.leaderLadder(block._id)
         if (ladder.indexOf(block.miner) === -1) return
 
-        // 5. Dedupe: each hash is relayed at most once, whatever the peer count.
-        if (p2p.alreadyRelayed(block.hash)) return
-        p2p.markBlockRelayed(block.hash)
+        // 5. The header hash must BE the hash of the body we were handed.
+        //    R19: a peer could keep a valid hash/signature pair (both cover the
+        //    header) but corrupt the transactions. Recording that hash as "seen"
+        //    then poisoned the dedupe, so the genuine copy was dropped forever.
+        //
+        //    A corrupted body is NOT relayed and does not touch node_status, but
+        //    it is still handed to consensus: consensus.round() re-derives the
+        //    hash and refuses it, and the relay dedupe must never be the thing
+        //    that decides whether consensus sees a block.
+        const bodyOk = p2p.blockBodyMatchesHash(block)
+        if (!bodyOk)
+            logr.warn('NEW_BLOCK body does not match its hash at #'
+                + block._id + '#' + String(block.hash).substr(0, 8))
 
-        // Validated: it is safe to record what this peer claims and to relay.
-        socket.node_status.head_block = block._id
-        socket.node_status.head_block_hash = block.hash
-        socket.node_status.previous_block_hash = block.phash
-        p2p.blockSenders[block.hash] = { ws, ts: Date.now() }
+        // Do not record or relay anything while catching up: the block is applied
+        // by the recovery path, and touching the dedupe here would drop the
+        // genuine re-delivery once we are ready (R19). node_status stays stale on
+        // purpose — recover() drives itself from peer status, not from this.
+        if (p2p.recovering) {
+            consensus.round(0, block)
+            return
+        }
 
-        if (p2p.recovering) return
+        if (bodyOk) {
+            // Dedupe governs the RELAY only. consensus.round() always gets the
+            // block: it has its own hash dedupe, and swallowing a re-delivery here
+            // is what made a block unapplied-but-marked-seen.
+            if (!p2p.alreadyRelayed(block.hash)) {
+                p2p.markBlockRelayed(block.hash)
+                p2p.relayBlock(ws, message, block)
+            }
+            // Validated enough to record what this peer claims.
+            socket.node_status.head_block = block._id
+            socket.node_status.head_block_hash = block.hash
+            socket.node_status.previous_block_hash = block.phash
+            p2p.blockSenders[block.hash] = { ws, ts: Date.now() }
+        }
 
-        p2p.relayBlock(ws, message, block)
         consensus.round(0, block)
+    },
+    // True when sha256(body) equals the header hash. Mirrors what
+    // consensus.round()/isValidHashAndSignature recomputes, so a corrupted body
+    // can never be relayed or marked as seen.
+    blockBodyMatchesHash: (block) => {
+        try {
+            if (!block || typeof block.hash !== 'string' || !block.hash) return false
+            const computed = chain.calculateHashForBlock(block, true)
+            return typeof computed === 'string' && computed === block.hash
+        } catch (e) {
+            return false
+        }
     },
     // Verify a block signature against the miner's leader key (from the in-memory
     // epoch schedule). Returns false on any malformed input instead of throwing.

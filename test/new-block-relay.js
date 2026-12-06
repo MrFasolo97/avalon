@@ -30,11 +30,25 @@ const MINER_PUB = secp256k1.publicKeyCreate(MINER_PRIV)
 const MINER_PUB_B58 = bs58.encode(MINER_PUB)
 
 let headId = 100
+// The body hash the node recomputes. `validBlock()` signs this exact value, so a
+// test can corrupt the body while keeping a valid header hash+signature (R19).
+const crypto = require('crypto')
+function bodyHashOf(b) {
+    const copy = Object.assign({}, b)
+    delete copy.hash
+    delete copy.signature
+    return crypto.createHash('sha256').update(JSON.stringify(copy)).digest('hex')
+}
 global.chain = {
     schedule: { shuffle: [{ name: 'miner1', pub_leader: MINER_PUB_B58 }] },
     recentBlocks: [],
     getLatestBlock: () => ({ _id: headId, hash: 'head-hash' }),
     leaderLadder: () => ['miner1'],
+    calculateHashForBlock: (b, strip) => {
+        const copy = Object.assign({}, b)
+        if (strip) { delete copy.hash; delete copy.signature }
+        return crypto.createHash('sha256').update(JSON.stringify(copy)).digest('hex')
+    },
     markCatchUp: () => {},
     getNewKeyPair: () => ({ pub: 'pub', priv: 'priv' })
 }
@@ -68,8 +82,15 @@ function peer(headBlock) {
 }
 
 // consensus.round is stubbed: this test is about the relay gate, not consensus.
-// p2p.js resolves it as a global, like the other stubs above.
-global.consensus = { round: function (round, block) { rounds.push(block) } }
+// p2p.js resolves it as a global, like the other stubs above. It mirrors the real
+// contract: it receives the block and reports acceptance through cb(1).
+let roundAccepted = true
+global.consensus = {
+    round: function (round, block, cb) {
+        rounds.push(block)
+        if (cb) cb(roundAccepted ? 1 : -1)
+    }
+}
 
 let sender = null
 let otherA = null
@@ -79,12 +100,14 @@ function reset() {
     headId = 100
     relayed.length = 0
     rounds.length = 0
+    roundAccepted = true
     sender = peer(100)
     otherA = peer(50)
     otherB = peer(60)
     p2p.sockets = [sender, otherA, otherB]
     p2p.relayedBlocks = null
     p2p.blockSenders = {}
+    p2p.recovering = false
 }
 
 function sign(block) {
@@ -92,15 +115,17 @@ function sign(block) {
     return block
 }
 
+// A block whose header hash is the real hash of its own body (so the R19
+// body-vs-hash check passes), signed by the scheduled miner.
 function validBlock(overrides) {
     const b = Object.assign({
         _id: headId + 1,
-        hash: 'a'.repeat(64),
         phash: 'head-hash',
         timestamp: Date.now(),
         txs: [],
         miner: 'miner1'
     }, overrides || {})
+    b.hash = bodyHashOf(b)
     return sign(b)
 }
 
@@ -194,7 +219,12 @@ test('the same block from several peers is relayed only once', () => {
 
     assert.strictEqual(afterFirst, 2)
     assert.strictEqual(relayed.length, 2, 'a duplicate hash must not be amplified')
-    assert.strictEqual(rounds.length, 1, 'consensus is not re-entered for a known hash')
+    // R19: the relay dedupe must NOT gate consensus. Every copy is handed to
+    // consensus.round(), which has its own hash dedupe (it returns early on a
+    // known possBlock). Swallowing the re-delivery here is what left a block
+    // marked-seen but never applied.
+    assert.strictEqual(rounds.length, 3,
+        'every copy reaches consensus; it dedupes internally')
 })
 
 test('a peer already at the height is not sent the block again', () => {
@@ -211,6 +241,72 @@ test('the relayed-hash cache stays bounded', () => {
     reset()
     for (let i = 0; i < 5000; i++) p2p.markBlockRelayed('h' + i)
     assert.ok(p2p.relayedBlocks.size <= 2048, 'the cache must stay bounded, size=' + p2p.relayedBlocks.size)
+})
+
+console.log('\n--- R19: corrupted body must not poison the dedupe ---')
+
+test('a tampered body is dropped and does not block the genuine copy', () => {
+    reset()
+    const genuine = validBlock({ txs: [{ id: 'real-tx' }] })
+
+    // Same header hash and signature as `genuine`, but the transactions differ:
+    // sha256(body) no longer equals the header hash.
+    const tampered = Object.assign({}, genuine, { txs: [{ id: 'forged-tx' }] })
+
+    p2p.handleNewBlock(sender, { d: tampered })
+
+    assert.strictEqual(relayed.length, 0, 'a corrupted body must never be relayed')
+    assert.strictEqual(rounds.length, 1,
+        'consensus still sees it (it re-validates and rejects the hash itself)')
+    assert.ok(!p2p.alreadyRelayed(genuine.hash),
+        'the tampered copy must NOT mark the hash as seen')
+
+    // The genuine copy now arrives: it must be accepted and relayed.
+    p2p.handleNewBlock(sender, { d: genuine })
+    assert.strictEqual(relayed.length, 2,
+        'the genuine copy is relayed to both peers behind')
+    assert.ok(p2p.alreadyRelayed(genuine.hash), 'the genuine hash is now marked')
+    assert.strictEqual(rounds.length, 2, 'consensus received the genuine copy too')
+})
+
+console.log('\n--- R19: recovering must not consume the relay dedupe ---')
+
+test('a block during recovery is not marked as relayed', () => {
+    reset()
+    p2p.recovering = 501
+    const block = validBlock()
+
+    p2p.handleNewBlock(sender, { d: block })
+
+    assert.ok(!p2p.alreadyRelayed(block.hash),
+        'a block received while recovering must not enter the relay dedupe')
+    assert.strictEqual(relayed.length, 0, 'nothing is relayed while recovering')
+
+    // Once recovery finishes, the same block must be accepted and relayed.
+    p2p.recovering = false
+    p2p.handleNewBlock(sender, { d: block })
+
+    assert.ok(p2p.alreadyRelayed(block.hash), 'now it is marked as relayed')
+    assert.strictEqual(relayed.length, 2, 'and it is relayed to both peers behind')
+})
+
+console.log('\n--- R19: only head+1 is accepted ---')
+
+test('a block at head+2 is ignored (no window any more)', () => {
+    reset()
+    p2p.handleNewBlock(sender, { d: validBlock({ _id: headId + 2 }) })
+    assert.strictEqual(relayed.length, 0, 'only head+1 may be relayed')
+    assert.strictEqual(rounds.length, 0, 'consensus is not asked for a future height')
+    assert.strictEqual(sender.node_status.head_block, 100, 'the peer head is untouched')
+})
+
+test('a block at head+1 during recovery still reaches consensus', () => {
+    reset()
+    p2p.recovering = 200
+    const block = validBlock()
+    p2p.handleNewBlock(sender, { d: block })
+    assert.strictEqual(rounds.length, 1,
+        'the relay dedupe must never gate consensus.round()')
 })
 
 console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED')

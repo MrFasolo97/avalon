@@ -61,7 +61,7 @@ runs as part of `npm test`.
 | `G9-old-node.sh` | G9 | ~4 min (first run builds the image) | previous-release (`v2.0.3`) node, no-fork invariant |
 | `G10-all-leaders-down.sh` | G10 | ~2 min | deterministic halt |
 | `G11-halt-breaker-recovery.sh` | G11 | ~2 min | automatic recovery round |
-| `G12-halt-breaker-off.sh` | G12 | ~2 min | requires the testnet started with `docker-compose.drills-halt-breaker-off.yml` |
+| `G12-halt-breaker-off.sh` | G12 | ~2 min | requires `docker-compose.drills-halt-breaker-off.yml`. Two modes: default `AUTO_ROLLBACK=0` on the leaders (mainnet parity) and `LEADER_AUTO_ROLLBACK=1` (auto-rejoin). See `doc/mainnet-deployment-and-rollback.md` §7.2 |
 | `G13-stale-leader-restart.sh` | G13 | ~4 min | kills the scheduled leader, lets a backup fill the slot, restarts it stale — F8 fork regression |
 | `G14-slow-leader-view-change.sh` | G14 | ~3 min | requires the single-vote overlay; stops the scheduled leader and asserts a clean view-change finalization with no force-finalize / halt-breaker |
 

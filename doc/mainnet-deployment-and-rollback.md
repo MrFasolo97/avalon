@@ -256,23 +256,83 @@ an exhausted backoff without quorum leaves the chain halted and retries until 4/
 votes are available again — that is the G12 behaviour. Use the switch uniformly on every node
 or not at all; on mainnet leave it unset.
 
-`AUTO_ROLLBACK=1` is recommended **only on non-leader/sync nodes**. Snapshots are now copied
+`AUTO_ROLLBACK=1` is recommended **only on non-leader/sync nodes**. Snapshots are copied
 server-side with MongoDB `$out` (driver 4.17.2 / server 6.x; a bounded temp+rename fallback
 exists for servers without `$out`), so they no longer stream the whole state through Node,
 but the node still awaits the copy to keep the snapshot height-consistent. A block producer
 with `NODE_OWNER_PRIV`/`NODE_OWNER` can miss a turn while that copy runs: leave the flag unset
-on leaders (the node logs a startup warning if both are set).
+on leaders (the node logs a startup warning if both are set). The metadata row is written
+`ready:true` only after every collection was copied, so an interrupted snapshot fails closed.
+
+### 7.1 A leader on a minority fork — operator procedure
+
+A block producer has `AUTO_ROLLBACK` **off** by design (see above), so when the network
+settles on a branch this node did not build it will sit on the losing fork and refuse every
+incoming block: `CHAIN DIVERGENCE suspected at #N (our head #M): fetched block does not
+extend our chain`, followed by `Error Replay` until `max_recover_attempts` is exhausted.
+That is the correct, fail-closed behaviour — the node will not adopt a branch it cannot
+prove. It is **not** self-healing, so an operator must act:
+
+1. **Confirm it is a real fork, not a stall.** Compare the local block at the contested
+   height with two independent nodes:
+   ```bash
+   curl -s localhost:3001/block/<H> | grep -o '"hash":"[a-f0-9]*"'
+   ```
+   A different hash at the same height on a quorum of peers is a fork; identical hashes mean
+   the node is simply behind and normal catch-up will recover it (do nothing).
+2. **Let the majority finalise.** Do not restart peers or move stake. The chain continues on
+   the branch that reaches the 2/3 COMMIT quorum; this node is the one that is wrong.
+3. **Pick one of two remedies.**
+   - *Roll back this node (preferred).* Stop it, then restart with automatic rollback enabled
+     **for this one recovery run only**:
+     ```bash
+     AUTO_ROLLBACK=1 npm start          # or: docker run -e AUTO_ROLLBACK=1 ...
+     ```
+     On `CHAIN DIVERGENCE` it verifies the peers' transferable COMMIT proofs, rewinds to the
+     common ancestor (`config.maxReorgDepth`, default 10), restores the newest snapshot at or
+     below it, replays `snapshot+1..ancestor`, swaps the derived state in, truncates the
+     orphaned tail and resumes. Once the node has caught up, **unset the flag** so the leader
+     returns to the mainnet posture.
+   - *Resync from scratch (last resort).* Drop the node's database and block store and let it
+     catch up from peers. Slower, but it needs no snapshot within `maxReorgDepth`.
+4. **Verify.** `/count` matches peers, `/debug/statehash` agrees, and
+   `grep -c "CHAIN DIVERGENCE"` stops growing. If the ancestor would fall below
+   `consensus.localFinality()` the node refuses the rollback (a finalised block is never
+   reverted) — in that case only the resync path applies.
+
+Never enable `AUTO_ROLLBACK` permanently on a leader to "make recovery automatic": the
+snapshot pause can cost turns and jail, and the rollback only ever removes this node's own
+minority tail.
+
+### 7.2 Drill G12 — both modes
+
+The drill stack mirrors mainnet by default. `AUTO_ROLLBACK` on the drill miners is driven by
+`LEADER_AUTO_ROLLBACK`, so both postures are one environment variable apart:
+
+```bash
+# Mainnet parity: AUTO_ROLLBACK=0 on every leader (default).
+cd docker/testnet
+docker compose -p avalon-drills \
+  -f docker-compose.yml -f docker-compose.drills.yml \
+  -f docker-compose.drills-halt-breaker-off.yml up -d
+bash drills/G12-halt-breaker-off.sh
+
+# Auto-rejoin variant: AUTO_ROLLBACK=1 on the leaders.
+LEADER_AUTO_ROLLBACK=1 docker compose -p avalon-drills \
+  -f docker-compose.yml -f docker-compose.drills.yml \
+  -f docker-compose.drills-halt-breaker-off.yml up -d
+bash drills/G12-halt-breaker-off.sh
+```
+
+The first run is the parity check: the chain halts deterministically when the leaders are
+killed and resumes through normal consensus once 2/3 are back — no automatic rollback is
+involved, and a node that ended on a minority branch is expected to need the manual
+procedure in §7.1. The second run exercises automatic rejoin: a node left on a losing fork
+rolls itself back and rejoins without operator action. Verify with
+`docker inspect avalon-drills-miner1 --format '{{range .Config.Env}}{{println .}}{{end}}' | grep AUTO_ROLLBACK`.
 
 `QC_SHADOW=1` is the intended posture during the S→H observation window: it certifies the
 quorum on every block without being able to refuse one.
-
-`AUTO_ROLLBACK=1` is recommended **only on non-leader/sync nodes**. Taking a state snapshot
-briefly pauses block application; on a block producer (detected from `NODE_OWNER_PRIV` /
-`NODE_OWNER`) that can mean a missed turn and jail. Copies are performed server-side with
-MongoDB `$out` (driver 4.x, MongoDB 6.x) so the pause is short and no collection is loaded
-into the Node heap; the metadata row is written `ready:true` only after every collection was
-copied, so an interrupted snapshot fails closed. The node logs an explicit warning at startup
-if automatic rollback is enabled together with leader signing keys.
 
 ---
 

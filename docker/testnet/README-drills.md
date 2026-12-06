@@ -81,7 +81,7 @@ curl -s http://localhost:3201/schedule | jq
 | G9 | Old node during S1/H1 | start a `v2.0.x` tag | S1: follows; H1: stalls and resyncs, never forks |
 | G10 | All 5 leaders down | `docker stop avalon-drills-miner{1..5}` | deterministic halt, no fork |
 | G11 | 2 leaders killed in the same round | `docker kill` two miners | after ~21s the haltBreaker runs a recovery round with 3/3 unanimity |
-| G12 | 3 leaders killed, HALT_BREAKER=0 on all nodes | like G11 with the env off | deterministic halt (no sub-quorum fallback), restarting the leaders resumes once the 2/3 FF quorum is back |
+| G12 | 3 leaders killed, HALT_BREAKER=0 on all nodes | like G11 with the env off | deterministic halt (no sub-quorum fallback), restarting the leaders resumes once the 2/3 FF quorum is back. Two modes: `AUTO_ROLLBACK=0` on leaders by default (mainnet parity), or `LEADER_AUTO_ROLLBACK=1` to also exercise automatic rejoin — see `doc/mainnet-deployment-and-rollback.md` §7.2 |
 | G13 | Scheduled leader killed, then restarted stale | `docker kill` the leader; let a backup fill the slot; `docker start` it | no competing block at that height, network agrees (F8 fork regression) |
 
 ## Stop everything

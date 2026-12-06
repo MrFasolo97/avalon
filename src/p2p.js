@@ -1197,13 +1197,31 @@ let p2p = {
                     // so the jail/health fold would be missing those streaks,
                     // missed turns and backoff levels — a consensus fork the
                     // moment a leader is jailed. Take the minimum of both.
-                    const anchor = [snapshotHeight, restoredFrom]
-                        .filter(h => Number.isInteger(h))
-                    const base = anchor.length ? Math.min(...anchor) : null
+                    //
+                    // R15 (follow-up): when restore() DISCARDS the checkpoint
+                    // (bad hash, legacy doc, missing leader state) `restoredFrom`
+                    // is null and there is no fold to keep. The snapshot's jail
+                    // collection is a copy of that same rejected checkpoint, so
+                    // it cannot be trusted either: the only safe base is the
+                    // jail activation height, and the whole window is refolded
+                    // from local block history. Falling back to snapshotHeight
+                    // here left leaders 0..snapshotHeight behind activation
+                    // permanently un-jailed — the exact hole this finding names.
+                    const discarded = restoredFrom === null
+                    const base = discarded
+                        ? Math.max(leaderHealth.jailActivationHeight() - 1, 0)
+                        : (function () {
+                            const anchor = [snapshotHeight, restoredFrom]
+                                .filter(h => Number.isInteger(h))
+                            return anchor.length ? Math.min(...anchor) : null
+                        })()
                     const from = Number.isInteger(base)
                         ? Math.min(base + 1, ancestor + 1)
                         : ancestor + 1
-                    if (!Number.isInteger(base) || restoredFrom === null || base < restoredFrom)
+                    if (discarded)
+                        logr.warn('rollback: jail checkpoint unusable — refolding from activation height '
+                            + (base + 1) + ' to ' + ancestor + ' (snapshot ' + snapshotHeight + ')')
+                    else if (!Number.isInteger(base) || base < restoredFrom)
                         logr.debug('rollback replay base: ' + (base === null ? 'ancestor' : base)
                             + ' (snapshot ' + snapshotHeight + ', checkpoint '
                             + (restoredFrom === null ? 'none' : restoredFrom) + ')')
@@ -1250,7 +1268,15 @@ let p2p = {
                             leaderHealth.leaders = {}
                             restoredFrom = null
                         }
-                        const start = Number.isInteger(restoredFrom) ? restoredFrom : snapshotHeight
+                        // R15: the in-memory window must reach at least as far
+                        // back as the replay base. When the checkpoint was
+                        // discarded we refold from the jail activation height, so
+                        // the snapshot height is no longer the oldest block we
+                        // need to read.
+                        const fillFrom = restoredFrom === null
+                            ? Math.max(leaderHealth.jailActivationHeight(), 1)
+                            : (Number.isInteger(restoredFrom) ? restoredFrom : snapshotHeight)
+                        const start = Number.isInteger(fillFrom) ? fillFrom : snapshotHeight
                         if (Number.isInteger(start) && start > 0
                         && blocks.isOpen && blocks.fd && blocks.fillInMemoryBlocks)
                             try { blocks.fillInMemoryBlocks(start + 1) } catch (e) { return rj(e) }

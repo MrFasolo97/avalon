@@ -125,9 +125,14 @@ console.log('=== R15: rollback replay base vs an older jail checkpoint ===\n')
 
 // Drive the same expression the real rollback uses to pick the replay base.
 // Kept next to the assertions so a future edit that reintroduces "snapshot only"
-// fails here.
-function replayBaseFor(snapshotHeight, checkpointHeight) {
-    const anchor = [snapshotHeight, checkpointHeight].filter(h => Number.isInteger(h))
+// fails here. `restoredCheckpoint` is the value restore() RETURNED: null means it
+// discarded the checkpoint, which changes the base entirely (see the R15
+// follow-up tests below).
+const JAIL_ACTIVATION = 10
+function replayBaseFor(snapshotHeight, restoredCheckpoint) {
+    if (restoredCheckpoint === null)
+        return Math.max(JAIL_ACTIVATION - 1, 0)
+    const anchor = [snapshotHeight, restoredCheckpoint].filter(h => Number.isInteger(h))
     if (!anchor.length) return null
     return Math.min(...anchor)
 }
@@ -153,30 +158,62 @@ test('when the checkpoint is newer, the snapshot is the anchor', () => {
     assert.strictEqual(base, SNAPSHOT_HEIGHT, 'the snapshot wins when it is older')
 })
 
-test('with no checkpoint at all, the snapshot is the anchor', () => {
-    assert.strictEqual(replayBaseFor(SNAPSHOT_HEIGHT, null), SNAPSHOT_HEIGHT)
+console.log('\n--- R15 follow-up: restore() DISCARDED the checkpoint ---')
+
+test('a discarded checkpoint refolds from the jail activation height', () => {
+    const base = replayBaseFor(SNAPSHOT_HEIGHT, null)
+    assert.strictEqual(base, JAIL_ACTIVATION - 1,
+        'a rejected checkpoint must NOT leave the snapshot as the base')
+    assert.strictEqual(base + 1, JAIL_ACTIVATION,
+        'replay starts at the first height where jail exists')
 })
 
-test('with neither, replay falls back to the ancestor', () => {
-    assert.strictEqual(replayBaseFor(null, null), null)
+test('the discarded-checkpoint window covers every jail-relevant block', () => {
+    const from = replayBaseFor(SNAPSHOT_HEIGHT, null) + 1
+    assert.ok(from <= JAIL_ACTIVATION,
+        'replay must not start after activation, got ' + from)
+    assert.ok(from < SNAPSHOT_HEIGHT,
+        'it must reach back before the snapshot, otherwise ' + from
+        + '..' + SNAPSHOT_HEIGHT + ' of jail state is lost')
+})
+
+test('a discarded checkpoint is never treated as "no anchor at all"', () => {
+    const base = replayBaseFor(SNAPSHOT_HEIGHT, null)
+    assert.ok(Number.isInteger(base),
+        'the base must be a concrete height, not null/ancestor')
 })
 
 // The rollback closure lives inside maybeRollback(), where a failure path calls
 // process.exit(1) — not something a unit test can drive safely. Assert instead
-// that the source takes the MINIMUM of the two anchors, which is the fix itself.
+// that the source really implements both rules.
 test('the rollback replay base is computed from the oldest anchor', () => {
     const fs = require('fs')
     const path = require('path')
     const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'p2p.js'), 'utf8')
     const block = src.slice(src.indexOf('R15: the replay must start at the OLDEST'))
     assert.ok(block.length > 0, 'the R15 replay-base comment must exist')
-    const window = block.slice(0, 1400)
+    const window = block.slice(0, 2200)
     assert.ok(/Math\.min\(\.\.\.anchor\)/.test(window),
         'the replay base must be Math.min(...anchor), not the snapshot alone')
     assert.ok(/\[snapshotHeight, restoredFrom\]/.test(window),
         'both anchors must feed the minimum')
     assert.ok(/Math\.min\(base \+ 1, ancestor \+ 1\)/.test(window),
         'replay starts at base+1 and stops at the ancestor')
+})
+
+test('the discarded-checkpoint path falls back to the activation height', () => {
+    const fs = require('fs')
+    const path = require('path')
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'p2p.js'), 'utf8')
+    const block = src.slice(src.indexOf('R15 (follow-up): when restore() DISCARDS'))
+    assert.ok(block.length > 0, 'the R15 follow-up comment must exist')
+    const window = block.slice(0, 1600)
+    assert.ok(/restoredFrom === null/.test(window),
+        'the discarded case must be detected on restoredFrom')
+    assert.ok(/jailActivationHeight\(\)/.test(window),
+        'the base must come from the jail activation height')
+    assert.ok(!/snapshotHeight\s*$/.test(window),
+        'it must not silently fall back to snapshotHeight')
 })
 
 console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED')

@@ -183,35 +183,44 @@ let chain = {
             // ranked by timestamp picked the OLDEST (fewest votes), and the
             // height stalled waiting for a quorum that candidate could never get.
             //
-            // The replacement rule is STATE-based, not clock-based: a stale time
-            // bound cannot work here because the worker ticks exactly every
-            // blockTime, so any `age < k*blockTime` is either always true on the
-            // first tick (never replaces) or always false (replaces every tick —
-            // the bug both earlier versions had). Replace the previous proposal
-            // only when NOBODY voted for it: once it has even one vote it is a
-            // real candidate the network may still finalise, and dropping it
-            // would discard the only block with a chance of reaching quorum.
+            // R20: count only votes from OTHER nodes. endRound() records the
+            // producer's own name in possBlock[round] as soon as it broadcasts,
+            // so a raw length is almost always >= 1 and the cap could never fire
+            // — the candidate was never replaced, even when nobody else had seen
+            // it. Our own vote proves nothing about network acceptance.
             const ownHeight = newBlock._id
             const own = consensus.possBlocks.find(function(pb) {
                 return pb && pb.block && pb.block._id === ownHeight
                     && pb.block.miner === process.env.NODE_OWNER
             })
             if (own) {
-                let votes = 0
+                const me = process.env.NODE_OWNER
+                let peerVotes = 0
                 for (let r = 0; r < config.consensusRounds; r++)
-                    if (own[r] && own[r].length) votes += own[r].length
-                if (votes > 0) {
+                    if (Array.isArray(own[r]))
+                        for (let v = 0; v < own[r].length; v++)
+                            if (own[r][v] !== me) peerVotes++
+                if (peerVotes > 0) {
+                    // Someone else already voted for it: it is a real candidate
+                    // the network may still finalise, so keep it. R20: re-broadcast
+                    // instead of returning silently — a peer that restarted lost
+                    // its in-memory candidates, and without this re-send the height
+                    // could stall with a proposal only half the network knows.
                     logr.debug('mineBlock: own candidate for ' + ownHeight
-                        + ' already has ' + votes + ' vote(s); not proposing another')
+                        + ' has ' + peerVotes + ' peer vote(s); keeping and re-broadcasting it')
+                    if (!p2p.recovering && p2p.broadcastBlock)
+                        p2p.broadcastBlock(own.block)
                     cb(null, newBlock)
                     return
                 }
-                // Nobody voted for it: replacing it cannot lose a live quorum.
+                // Only our own vote (or none): nobody else has seen it, so
+                // replacing it cannot lose a live quorum.
                 consensus.possBlocks = consensus.possBlocks.filter(function(pb) {
                     return !(pb && pb.block && pb.block._id === ownHeight
                         && pb.block.miner === process.env.NODE_OWNER)
                 })
-                logr.debug('mineBlock: replacing unvoted own candidate for ' + ownHeight)
+                logr.debug('mineBlock: replacing own candidate for ' + ownHeight
+                    + ' (no peer votes)')
             }
 
             // at this point transactions in the pool seem all validated

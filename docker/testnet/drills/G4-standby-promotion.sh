@@ -21,7 +21,7 @@ stop_nodes "$VICTIM"
 trap 'start_nodes "$VICTIM"' EXIT
 
 # Wait for jail
-TIMEOUT=900
+TIMEOUT="${JAIL_TIMEOUT:-900}"
 deadline=$((SECONDS + TIMEOUT))
 jailed=false
 while [ $SECONDS -lt $deadline ]; do

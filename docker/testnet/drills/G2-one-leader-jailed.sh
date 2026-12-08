@@ -22,7 +22,7 @@ stop_nodes "$VICTIM"
 trap 'start_nodes "$VICTIM"' EXIT
 
 # Wait up to 15 minutes for jail
-TIMEOUT=900
+TIMEOUT="${JAIL_TIMEOUT:-900}"
 log "Waiting up to ${TIMEOUT}s for $VICTIM to be jailed..."
 deadline=$((SECONDS + TIMEOUT))
 jailed=false

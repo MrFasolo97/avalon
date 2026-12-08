@@ -18,7 +18,7 @@ stop_nodes "${VICTIMS[@]}"
 
 trap 'start_nodes "${VICTIMS[@]}"' EXIT
 
-TIMEOUT=1200
+TIMEOUT="${JAIL_TIMEOUT:-1200}"
 log "Waiting up to ${TIMEOUT}s for both victims to be jailed..."
 deadline=$((SECONDS + TIMEOUT))
 victim_names=()

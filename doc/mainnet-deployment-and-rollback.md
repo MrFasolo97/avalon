@@ -293,6 +293,15 @@ prove. It is **not** self-healing, so an operator must act:
      below it, replays `snapshot+1..ancestor`, swaps the derived state in, truncates the
      orphaned tail and resumes. Once the node has caught up, **unset the flag** so the leader
      returns to the mainnet posture.
+     The **full** state replay always starts at `snapshot + 1`, never earlier: replaying the
+     blocks the snapshot already contains would apply their transactions twice (R21). A jail
+     checkpoint that lags the snapshot, or that had to be discarded, is refolded separately
+     over `checkpoint+1..snapshot` (or from the jail activation height) by
+     `chain.rebuildLeaderHealth()`, which executes no transactions — so no block is ever
+     counted twice and the jail streak/backoff levels still reach back far enough.
+     Prerequisites: the ancestor must be at or above `consensus.localFinality()` and within
+     `config.maxReorgDepth` of the head; at least one usable state snapshot must exist at or
+     below the ancestor (`STATE_SNAPSHOT_INTERVAL` must not be `0`).
    - *Resync from scratch (last resort).* Drop the node's database and block store and let it
      catch up from peers. Slower, but it needs no snapshot within `maxReorgDepth`.
 4. **Verify.** `/count` matches peers, `/debug/statehash` agrees, and

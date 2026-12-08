@@ -1261,17 +1261,20 @@ let consensus = {
     handleForceFinalizeProposal: (message) => {
         if (!consensus.ffProposals) return
         const sender = message.s && message.s.n
+        // Diagnostics at `cons` level: a dropped FF vote was previously invisible
+        // at the drill log level, which made a lost quorum look like a network
+        // problem. Each guard says exactly why the vote did not count.
         if (!sender || !consensus.getActiveLeaderKey(sender)) {
-            logr.debug('FF drop ' + sender + ': no active key')
+            logr.cons('FF drop ' + sender + ': no active key')
             return
         }
         const actives = consensus.activeLeaders()
         if (actives.indexOf(sender) === -1) {
-            logr.debug('FF drop ' + sender + ': not in actives [' + actives.join(',') + ']')
+            logr.cons('FF drop ' + sender + ': not in actives [' + actives.join(',') + ']')
             return
         }
         if (message.d.height !== consensus.ffProposals.height) {
-            logr.debug('FF drop ' + sender + ': height ' + message.d.height + ' != ' + consensus.ffProposals.height)
+            logr.cons('FF drop ' + sender + ': height ' + message.d.height + ' != ' + consensus.ffProposals.height)
             return
         }
 
@@ -1315,7 +1318,7 @@ let consensus = {
             }
         
         if (!consensus.ffProposals.proposals[hash]) {
-            logr.debug('FF drop ' + sender + ': no local block for ' + (hash || '').substr(0, 8))
+            logr.cons('FF drop ' + sender + ': no local block for ' + (hash || '').substr(0, 8))
             return
         }
 
@@ -1324,7 +1327,7 @@ let consensus = {
         const prevVote = consensus.ffProposals.respondents[sender]
         if (prevVote && prevVote !== hash && !consensus.ffBetter(message.d.height, hash, prevVote)) {
             consensus.ffMonotoneRejects++
-            logr.debug('FF ignoring non-monotone re-vote from ' + sender + ' at height ' + message.d.height)
+            logr.cons('FF ignoring non-monotone re-vote from ' + sender + ' at height ' + message.d.height)
             return
         }
 

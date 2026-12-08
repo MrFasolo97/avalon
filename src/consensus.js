@@ -1278,6 +1278,21 @@ let consensus = {
         // Determine which hash this sender is voting for
         let hash = message.d.hash
         const senderHashes = Array.isArray(message.d.hashes) ? message.d.hashes : []
+        // R23: fetch the candidates we are missing on EVERY proposal, not only
+        // when we have none of them.
+        //
+        // This used to live inside `if (!hash)`, so a node that already held one
+        // of the sender's candidates never asked for the rest. Two producers at
+        // one height then split the fleet permanently: miner1/miner2 voted their
+        // local 17a0855b while miner3/4/5 voted fb66e39f, 2-vs-3, and neither
+        // side could ever reach the 4/5 quorum. Every retry reproduced the exact
+        // same split because nobody ever learned about the other candidate —
+        // FF_FETCH stayed at 0 for the whole round.
+        //
+        // requestForceFinalizeBlocks() is already idempotent (dedupe by hash,
+        // capped at maxCandidates) and only gossips, it never votes.
+        if (senderHashes.length > 0 && p2p && p2p.broadcast)
+            consensus.requestForceFinalizeBlocks(message.d.height, senderHashes)
         if (!hash && senderHashes.length > 0) {
             // Pick best local match from the sender's candidate list
             const local = consensus.possBlocks.filter(pb =>
@@ -1286,11 +1301,6 @@ let consensus = {
             )
             local.sort((a, b) => chain.compareBlockRank(chain.deriveBlockRank(a.block), chain.deriveBlockRank(b.block)))
             hash = local[0] && local[0].block.hash
-
-            // Fetch any candidate hashes we do not have yet so that we can
-            // evaluate them on equal footing with our local winner.
-            if (p2p && p2p.broadcast)
-                consensus.requestForceFinalizeBlocks(message.d.height, senderHashes)
         }
         if (!hash) return
 

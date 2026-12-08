@@ -46,6 +46,7 @@ const tests = [
     'recover-retry.js',
     'mine-block-cap.js',
     'rollback-checkpoint-gap.js',
+    'rollback-no-double-apply.js',
     'new-block-relay.js',
     'rollback-rebuild-bson.js',
     'rollback-rebuild-mongo.js',

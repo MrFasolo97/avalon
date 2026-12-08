@@ -51,6 +51,11 @@ global.chain = {
     getLatestBlock: () => ({ _id: localHead, hash: 'local-head', phash: 'local-parent' }),
     // Real signature: (startHeight, inclusiveEndHeight, cb).
     rebuildState: (from, end, cb) => { calls.push('rebuild:' + from + '/' + end); cb(null, end) },
+    // R21: the missing jail window is refolded separately, with no transactions.
+    rebuildLeaderHealth: (cb, cp, startHeight, endHeight) => {
+        calls.push('rebuild-jail:' + startHeight + '/' + endHeight)
+        cb(null, 0)
+    },
     // R13: checkpoint verification reads the local canonical block's hash.
     // Mirrors the real chain.readBlockHashAt() backed by the BSON block store.
     readBlockHashAt: (h, cb) => {
@@ -286,12 +291,11 @@ async function main() {
             'preflight-snapshot:5', 'mark-rollback', 'cache-rollback', 'reset-state:5',
             'cache-clear', 'dao-reset', 'daoMaster-reset', 'voteState-reset', 'reset-proof',
             'cancel-ff', 'leaderStats-reset',
-            // R15 follow-up: no checkpoint is loaded in this harness, so restore()
-            // is never reached and `restoredFrom` is null — the jail fold is
-            // rebuilt from the jail activation height (0 here), not from the
-            // snapshot at #5. Replaying only 6/5 would leave every leader below
-            // the snapshot un-jailed.
-            'rebuild:1/5',
+            // R21: no checkpoint is loaded in this harness, so the jail window
+            // [activation..snapshot] is refolded SEPARATELY and without
+            // executing transactions; the full replay still starts at
+            // snapshot+1 = 6. Replaying from 1 would apply blocks 1..5 twice.
+            'rebuild-jail:1/5', 'rebuild:6/5',
             'finalize-swap', 'mark-swapped',
             'truncate-blocks:5', 'tx-requeued:tx6', 'tx-requeued:tx7', 'tx-requeued:tx8',
             'clear-marker', 'recover'

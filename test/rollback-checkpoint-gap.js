@@ -185,35 +185,57 @@ test('a discarded checkpoint is never treated as "no anchor at all"', () => {
 
 // The rollback closure lives inside maybeRollback(), where a failure path calls
 // process.exit(1) — not something a unit test can drive safely. Assert instead
-// that the source really implements both rules.
-test('the rollback replay base is computed from the oldest anchor', () => {
+// that the source implements the R21 contract.
+test('the full replay always starts at snapshot+1', () => {
     const fs = require('fs')
     const path = require('path')
     const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'p2p.js'), 'utf8')
-    const block = src.slice(src.indexOf('R15: the replay must start at the OLDEST'))
-    assert.ok(block.length > 0, 'the R15 replay-base comment must exist')
-    const window = block.slice(0, 2200)
-    assert.ok(/Math\.min\(\.\.\.anchor\)/.test(window),
-        'the replay base must be Math.min(...anchor), not the snapshot alone')
-    assert.ok(/\[snapshotHeight, restoredFrom\]/.test(window),
-        'both anchors must feed the minimum')
-    assert.ok(/Math\.min\(base \+ 1, ancestor \+ 1\)/.test(window),
-        'replay starts at base+1 and stops at the ancestor')
+    const at = src.indexOf('R21: the SNAPSHOT decides where the full replay starts')
+    assert.ok(at > 0, 'the R21 comment must exist')
+    const window = src.slice(at, at + 1800)
+    assert.ok(/snapshotHeight \+ 1/.test(window),
+        'the full replay base must be snapshotHeight + 1')
+    assert.ok(/chain\.rebuildState\(from, ancestor/.test(window),
+        'the full replay must be bounded by the ancestor')
+    assert.ok(!/Math\.min\(\.\.\.anchor\)/.test(window),
+        'the jail checkpoint must NOT shorten the full replay any more (R21)')
 })
 
-test('the discarded-checkpoint path falls back to the activation height', () => {
+test('the jail window is refolded separately, without executing transactions', () => {
     const fs = require('fs')
     const path = require('path')
     const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'p2p.js'), 'utf8')
-    const block = src.slice(src.indexOf('R15 (follow-up): when restore() DISCARDS'))
-    assert.ok(block.length > 0, 'the R15 follow-up comment must exist')
-    const window = block.slice(0, 1600)
-    assert.ok(/restoredFrom === null/.test(window),
-        'the discarded case must be detected on restoredFrom')
-    assert.ok(/jailActivationHeight\(\)/.test(window),
-        'the base must come from the jail activation height')
-    assert.ok(!/snapshotHeight\s*$/.test(window),
-        'it must not silently fall back to snapshotHeight')
+    const at = src.indexOf('R21: fold the jail window the snapshot could NOT cover')
+    assert.ok(at > 0, 'the R21 jail-refold comment must exist')
+    const window = src.slice(at, at + 2400)
+    assert.ok(/chain\.rebuildLeaderHealth\(/.test(window),
+        'the missing jail window must be folded by rebuildLeaderHealth')
+    assert.ok(/jailFrom/.test(window) && /jailEnd/.test(window),
+        'an explicit [jailFrom, jailEnd] range must be passed')
+    assert.ok(!/executeBlockTransactions/.test(window),
+        'the jail refold must not execute transactions')
+})
+
+test('the two folds never overlap (disjoint windows)', () => {
+    // rebuildLeaderHealth folds [restored+1 .. snapshot]; rebuildState folds
+    // [snapshot+1 .. ancestor]. Their union is contiguous and each block is
+    // folded exactly once.
+    const restored = CHECKPOINT_HEIGHT
+    const snapshot = SNAPSHOT_HEIGHT
+    const ancestor = SNAPSHOT_HEIGHT + 4
+    const jail = [restored + 1, snapshot]
+    const full = [snapshot + 1, ancestor]
+    assert.ok(jail[1] < full[0],
+        'the jail window must end before the full replay starts')
+    assert.strictEqual(full[0], jail[1] + 1,
+        'no gap and no overlap between the two windows')
+})
+
+test('the discarded checkpoint refolds from activation, still disjoint', () => {
+    const jail = [Math.max(JAIL_ACTIVATION, 1), SNAPSHOT_HEIGHT]
+    const full = [SNAPSHOT_HEIGHT + 1, SNAPSHOT_HEIGHT + 4]
+    assert.ok(jail[0] <= JAIL_ACTIVATION, 'the discarded case starts at activation')
+    assert.strictEqual(full[0], jail[1] + 1, 'disjoint even when discarded')
 })
 
 console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED')

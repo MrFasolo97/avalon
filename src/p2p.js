@@ -1188,43 +1188,27 @@ let p2p = {
             rebuildState: (endHeight) => new Promise((rs, rj) => {
                 const ancestor = Number.isInteger(endHeight) ? endHeight : decision.ancestor
                 const invoke = (restoredFrom) => {
-                    // R15: the replay must start at the OLDEST state we actually
-                    // restored. The snapshot gives one anchor, but the jail
-                    // checkpoint it carries can be older (persistCheckpoint is
-                    // best-effort and a snapshot can capture a checkpoint that
-                    // lags it). Starting at the snapshot height in that case
-                    // skips every block between checkpoint+1 and snapshotHeight,
-                    // so the jail/health fold would be missing those streaks,
-                    // missed turns and backoff levels — a consensus fork the
-                    // moment a leader is jailed. Take the minimum of both.
+                    // R21: the SNAPSHOT decides where the full replay starts, and
+                    // that is snapshotHeight + 1. chain.rebuildState() re-executes
+                    // every block (transactions, eco, dao, AND leaderHealth), so
+                    // starting it at min(snapshot, checkpoint) ran every block
+                    // between the checkpoint and the snapshot a SECOND time on a
+                    // state that already contained them: doubled transfers,
+                    // doubled votes, and "Invalid tx(s)" crashes mid-rollback.
                     //
-                    // R15 (follow-up): when restore() DISCARDS the checkpoint
-                    // (bad hash, legacy doc, missing leader state) `restoredFrom`
-                    // is null and there is no fold to keep. The snapshot's jail
-                    // collection is a copy of that same rejected checkpoint, so
-                    // it cannot be trusted either: the only safe base is the
-                    // jail activation height, and the whole window is refolded
-                    // from local block history. Falling back to snapshotHeight
-                    // here left leaders 0..snapshotHeight behind activation
-                    // permanently un-jailed — the exact hole this finding names.
-                    const discarded = restoredFrom === null
-                    const base = discarded
-                        ? Math.max(leaderHealth.jailActivationHeight() - 1, 0)
-                        : (function () {
-                            const anchor = [snapshotHeight, restoredFrom]
-                                .filter(h => Number.isInteger(h))
-                            return anchor.length ? Math.min(...anchor) : null
-                        })()
-                    const from = Number.isInteger(base)
-                        ? Math.min(base + 1, ancestor + 1)
+                    // The jail checkpoint no longer influences the full replay.
+                    // When it is older than the snapshot, or was discarded, the
+                    // missing jail window is folded separately below by
+                    // chain.rebuildLeaderHealth(), which runs no transactions.
+                    const from = Number.isInteger(snapshotHeight)
+                        ? Math.min(snapshotHeight + 1, ancestor + 1)
                         : ancestor + 1
-                    if (discarded)
-                        logr.warn('rollback: jail checkpoint unusable — refolding from activation height '
-                            + (base + 1) + ' to ' + ancestor + ' (snapshot ' + snapshotHeight + ')')
-                    else if (!Number.isInteger(base) || base < restoredFrom)
-                        logr.debug('rollback replay base: ' + (base === null ? 'ancestor' : base)
-                            + ' (snapshot ' + snapshotHeight + ', checkpoint '
-                            + (restoredFrom === null ? 'none' : restoredFrom) + ')')
+                    if (restoredFrom !== null && restoredFrom !== snapshotHeight
+                    && Number.isInteger(restoredFrom))
+                        logr.warn('rollback: jail checkpoint #' + restoredFrom
+                            + ' differs from snapshot #' + snapshotHeight
+                            + ' — full replay still starts at ' + from
+                            + ', jail refolded separately')
                     chain.rebuildState(from, ancestor, (e, builtTo) => {
                         if (e) return rj(e)
                         // R5: keep the persisted jail checkpoint in step with the
@@ -1269,21 +1253,37 @@ let p2p = {
                             restoredFrom = null
                         }
                         // R15: the in-memory window must reach at least as far
-                        // back as the replay base. When the checkpoint was
-                        // discarded we refold from the jail activation height, so
-                        // the snapshot height is no longer the oldest block we
-                        // need to read.
+                        // back as the jail fold base. When the checkpoint was
+                        // discarded we refold from the jail activation height.
                         const fillFrom = restoredFrom === null
                             ? Math.max(leaderHealth.jailActivationHeight(), 1)
                             : (Number.isInteger(restoredFrom) ? restoredFrom : snapshotHeight)
                         const start = Number.isInteger(fillFrom) ? fillFrom : snapshotHeight
-                        if (Number.isInteger(start) && start > 0
-                        && blocks.isOpen && blocks.fd && blocks.fillInMemoryBlocks)
-                            try { blocks.fillInMemoryBlocks(start + 1) } catch (e) { return rj(e) }
-                        if (Number.isInteger(start) && start > 0
-                        && !blocks.isOpen && mongo.fillInMemoryBlocks)
-                            mongo.fillInMemoryBlocks(() => invoke(restoredFrom), start + 1)
-                        else invoke(restoredFrom)
+                        // R21: fold the jail window the snapshot could NOT cover,
+                        // i.e. restored+1 .. snapshotHeight, WITHOUT executing any
+                        // transaction. chain.rebuildState() folds snapshot+1 ..
+                        // ancestor itself, so the two ranges are disjoint by
+                        // construction and leaderHealth never sees a block twice.
+                        const jailEnd = Number.isInteger(snapshotHeight) ? snapshotHeight : ancestor
+                        const jailFrom = Number.isInteger(restoredFrom)
+                            ? restoredFrom + 1
+                            : Math.max(leaderHealth.jailActivationHeight(), 1)
+                        const continueReplay = () => {
+                            if (Number.isInteger(start) && start > 0
+                            && blocks.isOpen && blocks.fd && blocks.fillInMemoryBlocks)
+                                try { blocks.fillInMemoryBlocks(start + 1) } catch (e) { return rj(e) }
+                            if (Number.isInteger(start) && start > 0
+                            && !blocks.isOpen && mongo.fillInMemoryBlocks)
+                                mongo.fillInMemoryBlocks(() => invoke(restoredFrom), start + 1)
+                            else invoke(restoredFrom)
+                        }
+                        if (jailEnd < jailFrom) return continueReplay()
+                        logr.debug('rollback: refolding jail state #' + jailFrom
+                            + '..' + jailEnd + ' separately from the full replay')
+                        chain.rebuildLeaderHealth((err) => {
+                            if (err) return rj(err)
+                            continueReplay()
+                        }, null, jailFrom, jailEnd)
                     }
                     if (cpHeight === null || cpHeight > ancestor) return applyCheckpoint(null, null)
                     chain.readBlockHashAt(cpHeight, (e, localHash) => {

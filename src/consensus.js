@@ -1255,7 +1255,8 @@ let consensus = {
             if (missing.length >= maxCandidates) break
         }
         if (missing.length === 0) return
-        logr.debug('FF_FETCH requesting ' + missing.length + ' candidate block(s) for height ' + height)
+        logr.cons('FF_FETCH requesting ' + missing.length + ' candidate block(s) for height ' + height
+            + ' [' + missing.map(h => String(h).substr(0, 8)).join(',') + ']')
         p2p.broadcast({ t: 8, d: { height, hashes: missing } })
     },
     handleForceFinalizeProposal: (message) => {
@@ -1564,7 +1565,13 @@ let consensus = {
         && typeof pb.block.hash === 'string' && pb.block.hash.length > 0),
     _forceFinalize: (height, candidateRetry) => {
         consensus.forceFinalizeTimeout = null
-        if (consensus.finalizing) return
+        // Diagnostics at `cons`: a synchronous bail-out here used to be silent at
+        // the drill log level, so a height that never entered an FF round looked
+        // identical to one whose round failed. Each exit now says why.
+        if (consensus.finalizing) {
+            logr.cons('FF skip ' + height + ': another finalize is already in flight')
+            return
+        }
         if (!config.forceFinalize) return
         if (height !== chain.getLatestBlock()._id + 1) return
 
@@ -1577,7 +1584,12 @@ let consensus = {
 
         let candidates = consensus.usableCandidates(height)
         if (candidates.length === 0) {
-            logr.warn('Force finalize has no candidates for height ' + height)
+            // Distinguish "nobody proposed" from "proposals exist but are
+            // unusable (no block hash)" — the second is a real fault and was
+            // reported with the same generic message before.
+            const raw = consensus.possBlocks.filter(pb => pb && pb.block && pb.block._id === height).length
+            logr.cons('FF skip ' + height + ': no usable candidates ('
+                + raw + ' possBlock(s) at that height)')
             consensus.finalizing = false
             return
         }
@@ -1731,6 +1743,27 @@ let consensus = {
             
             consensus.ffProposals = null
             consensus._applyForceFinalize(height, bestBlock || allCandidates[0], candidateRetry)
+            return
+        }
+
+        // R25: a round with no peers cannot possibly gather votes, so spending a
+        // backoff attempt on it is pure loss. This is exactly what happened on
+        // G12: the socket to the hub dropped mid-round ("a peer disconnected, 0
+        // peers left"), the four attempts burned out within 9 s while the node
+        // was alone, the chain declared itself halted, and the reconnect landed
+        // 400 ms after the last attempt had already fired.
+        //
+        // Re-arm at the same ffAttempt instead, so the budget is only consumed
+        // by rounds that actually had someone to ask. A bounded retry (the
+        // smallest backoff) avoids a tight loop while disconnected.
+        if (!p2p || !p2p.sockets || p2p.sockets.length === 0) {
+            logr.cons('FF pause ' + height + ': no peers connected, retrying without '
+                + 'consuming an attempt (' + ffAttempt + '/' + FF_BACKOFF_MS.length + ')')
+            consensus.ffResolveTimeout = setTimeout(() => {
+                consensus._resolveForceFinalize(height, candidateRetry, ffAttempt)
+            }, FF_BACKOFF_MS[0])
+            if (consensus.ffResolveTimeout && consensus.ffResolveTimeout.unref)
+                consensus.ffResolveTimeout.unref()
             return
         }
 

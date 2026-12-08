@@ -1619,7 +1619,20 @@ let consensus = {
                 consensus.ffVote = { height: height, hash: ownHash, rank: chain.deriveBlockRank(winner.block) }
         }
 
-        if (p2p && p2p.broadcast) {
+        // R22: only an ACTIVE leader may propose a force-finalize round.
+        //
+        // The vote bookkeeping above is gated on getActiveLeaderKey(ownName),
+        // but the broadcast below used to sit OUTSIDE that guard, so observers
+        // and standbys that are not in the epoch shuffle broadcast `t:7` anyway.
+        // Every receiver verifies the signature against getActiveLeaderKey(name),
+        // which is undefined for a non-scheduled sender, so each such proposal
+        // is dropped as "wrong FF signature" — pure noise that also bumped the
+        // per-socket message rate and made the failures look like a relay bug.
+        //
+        // The local FF round still resolves (it may legitimately apply a block
+        // from the responses), only the proposal we cannot sign is suppressed.
+        const canPropose = !!consensus.getActiveLeaderKey(ownName)
+        if (canPropose && p2p && p2p.broadcast) {
             const proposal = consensus.signMessage({
                 t: 7,
                 d: { height, hashes: candidateHashes, timestamp: winner.block.timestamp }
@@ -1723,8 +1736,10 @@ let consensus = {
             consensus.ffProposals.respondents = prevRespondents
             consensus.ffProposals.respondentTs = prevTs
 
-            // Re-broadcast proposal in case peers missed it
-            if (p2p && p2p.broadcast) {
+            // Re-broadcast proposal in case peers missed it. Same R22 rule as
+            // _forceFinalize(): a node without an active leader key cannot sign a
+            // proposal any receiver will accept, so it must not send one.
+            if (p2p && p2p.broadcast && consensus.getActiveLeaderKey(process.env.NODE_OWNER)) {
                 const winner = allCandidates[0]
                 const proposal = consensus.signMessage({
                     t: 7,

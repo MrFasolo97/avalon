@@ -53,15 +53,6 @@ const events = require('./events')
 const consensusQuorum = require('./consensusQuorum')
 const divergence = require('./divergence')
 
-const ff_amplify_seen = {}
-
-setInterval(() => {
-    const now = Date.now()
-    for (const k in ff_amplify_seen)
-        if (now - ff_amplify_seen[k] > 120000)
-            delete ff_amplify_seen[k]
-}, 60000)
-
 const MessageType = {
     QUERY_NODE_STATUS: 0,
     NODE_STATUS: 1,
@@ -569,15 +560,24 @@ let p2p = {
                         logr.warn('Received wrong FF signature from ' + message.s.n)
                         return
                     }
-                    // Dedup by sender+signature to prevent broadcast amplification
-                    const ffKey = message.s.n + '_' + message.s.s
-                    const now = Date.now()
-                    if (ff_amplify_seen[ffKey] && now - ff_amplify_seen[ffKey] < 120000) return
-                    ff_amplify_seen[ffKey] = now
-                    // Expire stale dedup entries
-                    for (const kk in ff_amplify_seen)
-                        if (Date.now() - ff_amplify_seen[kk] > 120000)
-                            delete ff_amplify_seen[kk]
+                    // R24: do NOT dedupe the force-finalize proposal by
+                    // signature.
+                    //
+                    // The proposal body is {height, hashes, timestamp}, all of
+                    // which are stable for a given height, so every RETRY of the
+                    // round re-broadcasts a byte-identical message and therefore
+                    // the identical signature. The 120 s seen-cache below then
+                    // dropped every retry, so a round whose votes did not all
+                    // arrive within the first ~600 ms could never recover: the
+                    // node kept logging "FF retry 1..3/4" and broadcasting
+                    // proposals the peers discarded, and the quorum stayed at
+                    // 0-4 of 5 (G12 never resumed).
+                    //
+                    // Amplification is already bounded twice for this type: the
+                    // signature is verified first, and isRateLimited() caps
+                    // BLOCK_CONF_ROUND/FORCE_FINALIZE at P2P_MSG_RATE_MAX per
+                    // socket per second. The seen-cache is only load-bearing for
+                    // types where a re-delivery carries NEW information.
                     p2p.broadcastNotSent(message)
                     consensus.handleForceFinalizeProposal(message)
                 })

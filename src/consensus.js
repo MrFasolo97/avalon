@@ -1256,19 +1256,46 @@ let consensus = {
     },
     requestForceFinalizeBlocks: (height, hashes) => {
         if (!p2p || !p2p.broadcast || !Array.isArray(hashes) || hashes.length === 0) return
+        // R25: at most one fetch per (height, hash) per window.
+        //
+        // R23 moved this call out of the `if (!hash)` branch so it runs on EVERY
+        // received proposal. In a star topology the hub receives the same
+        // proposal from every miner within the same millisecond, so N identical
+        // calls fired at once (measured: three identical `FF_FETCH [fe0e4186]`
+        // at 12:38:55.168). The resulting t:8 storm tripped the per-socket rate
+        // limiter — 137k "rate limit exceeded" lines and 23 socket closes in
+        // five minutes — and closing a socket makes the peer reconnect and
+        // re-broadcast, which amplified the storm further.
+        //
+        // A short window collapses the duplicates WITHOUT losing a genuinely new
+        // candidate: a different hash arriving later still fetches immediately.
+        const now = Date.now()
+        if (!consensus._ffFetchAt) consensus._ffFetchAt = {}
+        // Prune expired entries so the map stays bounded on a long-running node:
+        // without this it grows by one entry per fetched candidate forever.
+        for (const k in consensus._ffFetchAt)
+            if (now - consensus._ffFetchAt[k] >= 1000) delete consensus._ffFetchAt[k]
         // Dedupe and cap: a runaway list (hundreds of stale hashes accumulated
         // while the chain was halted) must not turn into a fetch storm. Only a
         // handful of candidates can ever matter at one height (one per leader).
+        //
+        // The window is keyed on height+hash, NOT on height alone. Keying on the
+        // height would suppress a request for a genuinely DIFFERENT candidate
+        // that shows up inside the same second, which is exactly the case this
+        // function exists for (two producers at one height).
         const maxCandidates = Math.max((config.leaders || 5) * 2, 1)
         const seen = {}
         const missing = []
         for (const h of hashes) {
             if (typeof h !== 'string' || seen[h]) continue
             seen[h] = true
-            if (!consensus.findPossBlockByHash(h)) missing.push(h)
+            if (consensus.findPossBlockByHash(h)) continue
+            if (consensus._ffFetchAt[height + ':' + h]) continue
+            missing.push(h)
             if (missing.length >= maxCandidates) break
         }
         if (missing.length === 0) return
+        for (const h of missing) consensus._ffFetchAt[height + ':' + h] = now
         logr.cons('FF_FETCH requesting ' + missing.length + ' candidate block(s) for height ' + height
             + ' [' + missing.map(h => String(h).substr(0, 8)).join(',') + ']')
         p2p.broadcast({ t: 8, d: { height, hashes: missing } })
@@ -1353,6 +1380,22 @@ let consensus = {
             }
         
         if (!consensus.ffProposals.proposals[hash]) {
+            // R25: this node is voting for a block we do not hold. Ask for THAT
+            // hash before dropping the vote.
+            //
+            // Dropping it silently was only survivable because the t:7 echo loop
+            // (before the echo fix) kept re-delivering every proposal to every
+            // node until the candidate arrived by brute force. With the echo
+            // suppressed, a split vote stays split forever: during G12 the hub
+            // held miner4's 125#257549d6 while miner1/2/3/5 voted b4a5085c, the
+            // hub logged "FF drop: no local block for b4a5085c" and never asked
+            // for it, and the chain froze at 125 in both runs.
+            //
+            // The sender demonstrably has this block (it is voting for it), so a
+            // targeted FF_FETCH is the reliable way to close the gap. It is
+            // rate-limited per hash, so repeating the drop costs nothing.
+            if (p2p && p2p.broadcast)
+                consensus.requestForceFinalizeBlocks(message.d.height, [hash])
             logr.cons('FF drop ' + sender + ': no local block for ' + (hash || '').substr(0, 8))
             return
         }

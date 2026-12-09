@@ -1572,6 +1572,9 @@ let p2p = {
         })
     },
     addRecursive: (block) => {
+        // R31: this is the REPLAY path — the block is being applied to rebuild
+        // state from a peer that is ahead, so the skip attestation cannot be
+        // adjudicated against a ladder this node has not caught up to yet.
         chain.validateAndAddBlock(block, true, function(err, newBlock) {
             if (err) {
                 // Divergence detection (F8): the fetched block does not extend our
@@ -1665,7 +1668,7 @@ let p2p = {
                             p2p.addRecursive(p2p.recoveredBlocks[chain.getLatestBlock()._id+1])
                     }, 1)
             }     
-        })
+        }, { replay: true })
     },
     cleanRoundConfHistory: () => {
         logr.trace('Cleaning old p2p messages history')

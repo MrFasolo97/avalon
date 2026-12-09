@@ -22,6 +22,12 @@ const RECOVER_BLOCK_TIMEOUT = 15000
 // Bounded dedupe set: each relayed block hash is remembered so a re-delivery is
 // not amplified. Map keeps insertion order, so the oldest entry is evicted first.
 const MAX_RELAYED_HASHES = 2048
+// R26: force-finalize fetch/answer relay. The TTL matches the FF round's own
+// backoff budget (4 attempts, ~9 s), so a relayed request stays useful for as
+// long as the round can still converge, and the bounded maps cannot grow
+// without limit on a long-running node.
+const FF_RELAY_TTL = 20000
+const MAX_FF_RELAYED = 2048
 // per-socket throttle for the message types that trigger expensive local work
 // (block revalidation, disk reads, consensus rounds)
 const msg_rate_window = 1000
@@ -321,7 +327,9 @@ let p2p = {
             }
             ws.msgCount++
             if (ws.msgCount > msg_rate_max) {
-                logr.warn('P2P message rate limit exceeded, disconnecting peer')
+                logr.warn('P2P message rate limit exceeded (t=' + t + ', count='
+                    + ws.msgCount + '/' + msg_rate_max + ' per ' + msg_rate_window
+                    + 'ms), disconnecting peer')
                 return true
             }
             return false
@@ -560,24 +568,29 @@ let p2p = {
                         logr.warn('Received wrong FF signature from ' + message.s.n)
                         return
                     }
-                    // R24: do NOT dedupe the force-finalize proposal by
-                    // signature.
+                    // R25: record the signature on the RECEIVING socket so
+                    // broadcastNotSent() can suppress the echo, exactly as the
+                    // BLOCK_CONF_ROUND branch above already does for t:6.
                     //
-                    // The proposal body is {height, hashes, timestamp}, all of
-                    // which are stable for a given height, so every RETRY of the
-                    // round re-broadcasts a byte-identical message and therefore
-                    // the identical signature. The 120 s seen-cache below then
-                    // dropped every retry, so a round whose votes did not all
-                    // arrive within the first ~600 ms could never recover: the
-                    // node kept logging "FF retry 1..3/4" and broadcasting
-                    // proposals the peers discarded, and the quorum stayed at
-                    // 0-4 of 5 (G12 never resumed).
+                    // Without this line `sentUs` stayed empty for proposals, so
+                    // broadcastNotSent() skipped nobody and relayed the proposal
+                    // to EVERY socket — including the one it just arrived on.
+                    // The peer then relayed it back, and the two ping-ponged the
+                    // same signed message forever: 23k-6k rate-limit hits per
+                    // second on the hub for 69 s during G12, mass socket
+                    // disconnects, re-handshakes and a repeated flood.
                     //
-                    // Amplification is already bounded twice for this type: the
-                    // signature is verified first, and isRateLimited() caps
-                    // BLOCK_CONF_ROUND/FORCE_FINALIZE at P2P_MSG_RATE_MAX per
-                    // socket per second. The seen-cache is only load-bearing for
-                    // types where a re-delivery carries NEW information.
+                    // R24 removed the 120 s signature cache because it also ate
+                    // legitimate RETRIES of a round (byte-identical messages).
+                    // This is the correct discriminator: the cache is about
+                    // RELAY, not about processing. A retry is still processed
+                    // and counted below; it is only not echoed back to the peer
+                    // it came from, which already has it.
+                    if (p2p.sockets[p2p.sockets.indexOf(ws)]) {
+                        if (!p2p.sockets[p2p.sockets.indexOf(ws)].sentUs)
+                            p2p.sockets[p2p.sockets.indexOf(ws)].sentUs = []
+                        p2p.sockets[p2p.sockets.indexOf(ws)].sentUs.push([message.s.s, new Date().getTime()])
+                    }
                     p2p.broadcastNotSent(message)
                     consensus.handleForceFinalizeProposal(message)
                 })
@@ -589,22 +602,51 @@ let p2p = {
                 // (the block itself is signed and will be validated on arrival).
                 if (typeof message.d !== 'object' || !Number.isInteger(message.d.height)) break
                 const ffHashes = Array.isArray(message.d.hashes) ? message.d.hashes : [message.d.hash]
+                let ffServed = false
                 for (const ffHash of ffHashes) {
                     if (typeof ffHash !== 'string') continue
                     const found = consensus.findPossBlockByHash && consensus.findPossBlockByHash(ffHash)
                     if (found) {
                         p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: found.block })
+                        ffServed = true
                         continue
                     }
                     // Fall back to disk if we have it and it matches the height
                     if (!blocks.isOpen) continue
                     try {
                         const fromDisk = blocks.read(message.d.height)
-                        if (fromDisk && fromDisk.hash === ffHash)
+                        if (fromDisk && fromDisk.hash === ffHash) {
                             p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: fromDisk })
+                            ffServed = true
+                            continue
+                        }
                     } catch (e) {
                         // block not stored locally
                     }
+                }
+                // R26: relay the request when we cannot serve it ourselves.
+                //
+                // FF_FETCH is BROADCAST by the requester, but a broadcast only
+                // reaches the requester's own sockets. In a star topology that
+                // is the hub alone: miner2's request reaches the hub, the hub
+                // does not hold the block, and the one peer that does
+                // (miner1) never sees the request because it is not connected
+                // to miner2. The request dies at the hub.
+                //
+                // This is the same delivery gap NEW_BLOCK had (R17 relay), and it
+                // is why the FF quorum could not converge: measured on the
+                // 2026-12-08 drill run, the hub logged 1136 `FF_FETCH_SERVE miss`
+                // for height 142 while `FF_BLOCK recv` stayed at 0 on every node,
+                // and the chain froze with each node holding a different
+                // candidate.
+                //
+                // Relaying to our OTHER sockets lets the holder answer. The
+                // dedupe is per (height, hash) and bounded, so a request cannot
+                // ping-pong: a node that has already relayed this hash drops it.
+                if (!ffServed && p2p.relayForceFinalizeFetch) {
+                    logr.cons('FF_FETCH relay ' + message.d.height
+                        + ' [' + ffHashes.map(h => String(h).substr(0, 8)).join(',') + ']: not held locally')
+                    p2p.relayForceFinalizeFetch(ws, message)
                 }
                 break
 
@@ -612,6 +654,11 @@ let p2p = {
                 // Received a candidate block requested via FF_FETCH. Treat it like
                 // a NEW_BLOCK for the purpose of precommit / validation.
                 if (!message.d || !message.d.hash) break
+                // R26: forward the answer to the peer that needs it. The reply
+                // arrives on the socket that served it (often the hub), but the
+                // requester may be one of OUR other sockets — exactly the mirror
+                // image of the request-side gap above.
+                if (p2p.relayForceFinalizeBlock) p2p.relayForceFinalizeBlock(ws, message)
                 if (p2p.recovering) {
                     // If we are recovering, queue it as a recovered block if the
                     // height is useful; otherwise let normal recovery handle it.
@@ -619,8 +666,13 @@ let p2p = {
                         p2p.recoveredBlocks[message.d._id] = message.d
                     break
                 }
-                if (message.d._id === chain.getLatestBlock()._id + 1)
+                if (message.d._id === chain.getLatestBlock()._id + 1) {
+                    logr.cons('FF_BLOCK recv ' + String(message.d.hash).substr(0, 8)
+                        + ' at height ' + message.d._id)
                     consensus.round(0, message.d)
+                } else
+                    logr.cons('FF_BLOCK drop ' + String(message.d.hash).substr(0, 8)
+                        + ': height ' + message.d._id + ' != ' + (chain.getLatestBlock()._id + 1))
                 break
             }
         })
@@ -882,6 +934,71 @@ let p2p = {
             if (p2p.sockets[s].node_status
             && p2p.sockets[s].node_status.head_block >= block._id) continue
             p2p.sendJSON(p2p.sockets[s], message)
+        }
+    },
+    // R26: relay an FF_FETCH to our other sockets when we cannot serve it.
+    //
+    // In a star topology the requester reaches only the hub, so a request for a
+    // candidate held by a DIFFERENT miner dies at the hub. Relaying lets the
+    // holder answer. Deduped per (height, hash) with a bounded, self-trimming
+    // map: a node that already forwarded this request drops the duplicate, so
+    // two peers cannot ping-pong it.
+    relayForceFinalizeFetch: (fromWs, message) => {
+        if (!message.d || !Number.isInteger(message.d.height)) return
+        // R26: never relay a request for a height we have already passed.
+        //
+        // A node that finalised this height (or a later one) would otherwise keep
+        // forwarding a request for a block nobody needs any more. Measured during
+        // the 2026-12-08 run: miner4 was at 141 while the rest of the fleet was at
+        // 139, so it relayed `559e66aa@140` on every round — 137 times per node —
+        // and every receiver dropped the answer with "height 140 != 141". The
+        // request had become pure noise that re-armed the round each time.
+        if (message.d.height <= chain.getLatestBlock()._id) return
+        const hashes = Array.isArray(message.d.hashes) ? message.d.hashes : [message.d.hash]
+        const fresh = []
+        const now = Date.now()
+        if (!p2p.ffFetchRelayed) p2p.ffFetchRelayed = new Map()
+        for (const h of hashes) {
+            if (typeof h !== 'string') continue
+            const key = message.d.height + ':' + h
+            const seenAt = p2p.ffFetchRelayed.get(key)
+            if (seenAt && now - seenAt < FF_RELAY_TTL) continue
+            p2p.ffFetchRelayed.set(key, now)
+            fresh.push(h)
+        }
+        if (fresh.length === 0) return
+        // Evict expired entries so the map stays bounded on a long-running node.
+        for (const [k, t] of p2p.ffFetchRelayed)
+            if (now - t >= FF_RELAY_TTL) p2p.ffFetchRelayed.delete(k)
+        while (p2p.ffFetchRelayed.size > MAX_FF_RELAYED)
+            p2p.ffFetchRelayed.delete(p2p.ffFetchRelayed.keys().next().value)
+        const out = { t: MessageType.FF_FETCH, d: { height: message.d.height, hashes: fresh } }
+        for (let s = 0; s < p2p.sockets.length; s++) {
+            if (p2p.sockets[s] === fromWs) continue
+            p2p.sendJSON(p2p.sockets[s], out)
+        }
+    },
+    // R26: relay an FF_BLOCK to our other sockets, so the answer reaches a
+    // requester that is not connected to the node that served it. Same dedupe
+    // shape as the request side.
+    relayForceFinalizeBlock: (fromWs, message) => {
+        if (!message.d || typeof message.d.hash !== 'string' || !message.d.hash) return
+        // R26: same rule as the request side — a candidate below our head is dead
+        // weight. Forwarding it woke receivers that had already moved on.
+        if (!Number.isInteger(message.d._id)) return
+        if (message.d._id <= chain.getLatestBlock()._id) return
+        const now = Date.now()
+        if (!p2p.ffBlockRelayed) p2p.ffBlockRelayed = new Map()
+        const last = p2p.ffBlockRelayed.get(message.d.hash)
+        if (last && now - last < FF_RELAY_TTL) return
+        p2p.ffBlockRelayed.set(message.d.hash, now)
+        for (const [k, t] of p2p.ffBlockRelayed)
+            if (now - t >= FF_RELAY_TTL) p2p.ffBlockRelayed.delete(k)
+        while (p2p.ffBlockRelayed.size > MAX_FF_RELAYED)
+            p2p.ffBlockRelayed.delete(p2p.ffBlockRelayed.keys().next().value)
+        for (let s = 0; s < p2p.sockets.length; s++) {
+            if (p2p.sockets[s] === fromWs) continue
+            p2p.sendJSON(p2p.sockets[s], { t: MessageType.FF_BLOCK, d: message.d })
         }
     },
     // Remember a block hash we relayed, so a re-delivery is not amplified.

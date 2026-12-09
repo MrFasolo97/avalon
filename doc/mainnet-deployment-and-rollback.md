@@ -60,7 +60,8 @@ config — no env; activated at block `14,000,000` in `config.history`). Until t
 The view-change round election ships with this release: PRECOMMIT is round-aware
 (a higher-round backup is a legitimate handover) and COMMIT follows the node's own
 precommit lock, preferring the highest round with a precommit QC. `qcEnforce` stays OFF.
-Every node must run the same build before the cutover; the pre-`14,000,000` drills (G1–G13)
+Every node must run the same build before the cutover; the pre-`14,000,000` drills
+(G1–G13 on the default stack, plus G14 on the single-vote overlay)
 must be green with the gate OFF and G14 with it ON. Force-finalize fallback stays OFF
 (`forceFinalizeFallback: false`) — no halt recovery by bypassing quorum. Also out: economy
 fork `#13330000` (already excluded — see the migration runbook).
@@ -166,7 +167,7 @@ once passed).
 | G-1 | **Version census** | `scripts/upgrade-preflight.js` (below), or `curl -s localhost:3001/version` on every node; `NODE_STATUS`/`/peers` carry it too | 5/5 current leaders + 100% of known public validators on the frozen tag. A leader already jailed/absent is excluded (it cannot produce). |
 | G-2 | **Schedule agreement** | `scripts/upgrade-preflight.js` (below), or compare `/debug/statehash` and `/schedule` across all upgraded nodes | identical for ≥ **1,000 consecutive blocks** (catches F6/F7) |
 | G-3 | **Warn-mode clean** | `grep "skips mismatch" <log>` | **zero** for ≥ 1,000 blocks with `skipStrict: false` |
-| G-4 | **Drill matrix** | `bash docker/testnet/drills/run-all-drills.sh --long` on the **exact release artifact**, plus `bash G12-halt-breaker-off.sh` on a breaker-off stack | G1–G11, G13, G14, and G2/G3/G4 **green** in the suite; **G12 green** in its own run (it needs `HALT_BREAKER=0`, which would break G10/G11) |
+| G-4 | **Drill matrix** | `bash docker/testnet/drills/reset-and-run.sh` on the **exact release artifact** (or `run-all-drills.sh --long` on a stack you have already verified is clean) | G1–G11, G13 and G2/G3/G4 **green** in the suite (twelve drills). **G12** and **G14** need their own compose overlay and are run separately: G12 on a breaker-off stack (`bash G12-halt-breaker-off.sh`, because `HALT_BREAKER=0` would break G10/G11) and G14 on a single-vote stack (`docker-compose.drills-single-vote.yml`, because it asserts `singleVote` behaviour). `reset-and-run.sh` tears the project down, proves it is empty, starts it once, and refuses to run the suite unless every node is on the compose network, synced and free of jailed/absent leaders — running the drills on an unclean stack produces failures that say nothing about the code |
 | G-5 | **Rollback artifact** | per node, before `H` | pre-`H` DB snapshot + `blocks.bson` copy stored and verified |
 | G-6 | **Consensus flags** | `scripts/upgrade-preflight.js` (G-6), or `curl /consensus` on every node | every node reports the **same** `haltBreaker`, `qcEnforce: false`, and a `singleVote` that matches its height (`false` before `14,000,000`, `true` from it) |
 

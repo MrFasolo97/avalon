@@ -279,10 +279,18 @@ let consensus = {
         return -1
     },
     qcEligible: (h) => {
-        // S0' fallback = today's activeLeaders(), canonically sorted. Step H
-        // replaces this with a skips[]-derived set (plan Layer S/H).
+        // R29: the QC denominator must be the SAME set the production quorum is
+        // counted over. It used to be `activeLeaders()`, which under
+        // `quorumEligibility = 'lastTurn'` diverges from `eligibleLeaders()` at
+        // an epoch boundary (the recent blocks still name the departed master,
+        // so the active view can collapse to one node while the canonical set has
+        // five). `qcCheckThreshold` then reported QC-THRESHOLD-DIVERGENCE and the
+        // retained `justify` quorums were built and verified against the wrong n.
+        //
+        // `eligibleLeaders()` already returns `activeLeaders()` unchanged when
+        // the mode is not 'lastTurn', so the S0' fallback becomes that call.
         if (consensus.qc.eligibleHeight !== h) {
-            consensus.qc.eligible = consensusQuorum.canonicalEligible(consensus.activeLeaders())
+            consensus.qc.eligible = consensusQuorum.canonicalEligible(consensus.eligibleLeaders(h))
             consensus.qc.eligibleHeight = h
         }
         return consensus.qc.eligible
@@ -829,7 +837,13 @@ let consensus = {
                     // already on the canonical chain first — catch-up can advance
                     // the head without going through the commit-path cleanup.
                     consensus.pruneStaleCandidates()
-                    if (consensus.possBlocks.length >= consensus.activeLeaders().length * 2)
+                    // R29: size the queue from the SAME set the quorum counts
+                    // over. `activeLeaders()` can collapse to one name at an
+                    // epoch boundary, which shrank the capacity to 2 candidates
+                    // and made the node drop honest proposals it needed for
+                    // quorum. `eligibleLeaders()` keeps the configured width in
+                    // the legacy mode too, so the bound is unchanged there.
+                    if (consensus.possBlocks.length >= consensus.eligibleLeaders(block._id).length * 2)
                         logr.warn('possBlocks at capacity, not adding new block')
                     else {
                         consensus.possBlocks.push(possBlock)
@@ -1269,9 +1283,29 @@ let consensus = {
             logr.cons('FF drop ' + sender + ': no active key')
             return
         }
-        const actives = consensus.activeLeaders()
-        if (actives.indexOf(sender) === -1) {
-            logr.cons('FF drop ' + sender + ': not in actives [' + actives.join(',') + ']')
+        // R29: the vote guard must accept votes from the SAME set the quorum is
+        // counted over, which is `eligibleLeaders()` — not `activeLeaders()`.
+        //
+        // `_getQuorumThreshold()` divides by `eligibleLeaders()`, but this guard
+        // filtered on `activeLeaders()`. Under `quorumEligibility = 'lastTurn'`
+        // the two differ at an epoch boundary: `activeLeaders()` is derived from
+        // the recent blocks, and right after the master left the rotation those
+        // are all master blocks, so it returned only the scheduled leader (1)
+        // while the threshold was computed over the canonical set (5, q=4).
+        // A round then demanded 4 votes and discarded every one of them that did
+        // not come from that single node: `FF drop miner3: not in actives
+        // [miner2]` in a loop, chain frozen at height 60.
+        //
+        // Reproduced on the 2026-12-09 local run and confirmed pre-existing by
+        // stashing this branch's changes and observing the identical stall.
+        //
+        // Using eligibleLeaders() unconditionally is safe for the legacy mode
+        // too: under `quorumEligibility !== 'lastTurn'` that function returns
+        // `activeLeaders()` unchanged, so the historical behaviour is preserved
+        // by construction rather than by a duplicated branch.
+        const voterSet = consensus.eligibleLeaders(message.d.height)
+        if (voterSet.indexOf(sender) === -1) {
+            logr.cons('FF drop ' + sender + ': not in eligible [' + voterSet.join(',') + ']')
             return
         }
         if (message.d.height !== consensus.ffProposals.height) {
@@ -1703,7 +1737,10 @@ let consensus = {
             }
         }
 
-        const activeLeadersCount = consensus.activeLeaders().length
+        // R29: report the denominator the quorum is actually counted over.
+        // `activeLeaders()` could say "2/1 respondents" at an epoch boundary,
+        // which made a lost quorum look impossible to read.
+        const activeLeadersCount = consensus.eligibleLeaders(height).length
         const quorumThreshold = consensus._getQuorumThreshold()
         const respondents = consensus.ffProposals.respondents
         const respondentCount = Object.keys(respondents).length

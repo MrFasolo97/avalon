@@ -274,7 +274,7 @@ let chain = {
             })
         })
     },
-    validateAndAddBlock: (newBlock, revalidate, cb) => {
+    validateAndAddBlock: (newBlock, revalidate, cb, opts) => {
         // when we receive an outside block and check whether we should add it to our chain or not
         // H2: the whole path mutates shared state (head, cache, tx pool) and is
         // entered from several async sources at once. Run it strictly one block
@@ -351,7 +351,7 @@ let chain = {
                     // must not leave this promise pending forever.
                     if (adding && typeof adding.catch === 'function') adding.catch(reject)
                 })
-            })
+            }, opts)
         })).then(
             (block) => done(null, block),
             (err) => done(err)
@@ -846,7 +846,7 @@ let chain = {
             cb(true)
         })
     },
-    isValidNewBlock: (newBlock, verifyHashAndSignature, verifyTxValidity, cb) => {
+    isValidNewBlock: (newBlock, verifyHashAndSignature, verifyTxValidity, cb, opts) => {
         if (!newBlock) return
         // verify all block fields one by one
         if (!newBlock._id || typeof newBlock._id !== 'number') {
@@ -890,7 +890,30 @@ let chain = {
         const myPos = ladder.indexOf(newBlock.miner)
         const expectedSkips = myPos > 0 ? ladder.slice(0, myPos) : []
         const skipsCheck = chain.checkSkipAttestation(newBlock.skips, expectedSkips, newBlock.miner)
-        if (!skipsCheck.ok) {
+        // R31: during REPLAY the skip attestation cannot be adjudicated.
+        //
+        // `expectedSkips` is derived from `leaderLadder()`, which embeds the epoch
+        // schedule AND the last `config.leaders` entries of `chain.recentBlocks` —
+        // both node-local. A node that is catching up rebuilds its head one block
+        // at a time, so its ladder for the height it is replaying is not the one
+        // the producer used. Treating the mismatch as fatal there is a permanent
+        // stall: the node rejects the block it is trying to reach, retries the
+        // same height forever, and never catches up.
+        //
+        // Observed on the 2026-12-09 run right after G6 recreated two nodes with
+        // libfaketime: miner4 froze at 313 while the network was at 588, logging
+        // `invalid block skips at 314 (mismatch)` and `Recover attempt #N` without
+        // ever advancing.
+        //
+        // Replay is not the safety authority: the block already carries a quorum
+        // of COMMITs and its hash/signature/state execution are still verified
+        // here. Skip enforcement stays strict for live blocks, where the ladder
+        // IS the authoritative local view.
+        const replaying = !!(opts && opts.replay)
+        if (!skipsCheck.ok && replaying)
+            logr.warn('skip attestation not verifiable while replaying #' + newBlock._id
+                + ' (' + skipsCheck.reason + '): proceeding, the block is already finalised')
+        else if (!skipsCheck.ok) {
             const fatal = config.skipStrict && skipsCheck.reason !== 'absent'
             const missingBackupAttestation = config.skipStrict && myPos > 0 && skipsCheck.reason === 'absent'
             if (fatal || missingBackupAttestation) {
@@ -902,6 +925,7 @@ let chain = {
                 logr.warn('invalid block skips at '+newBlock._id+' ('+skipsCheck.reason+'): '
                     +JSON.stringify(newBlock.skips)+' expected '+JSON.stringify(expectedSkips))
         }
+        
 
 
         if (newBlock.missedBy && typeof newBlock.missedBy !== 'string')

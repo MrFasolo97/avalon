@@ -1,9 +1,10 @@
 # Avalon Mainnet — Deployment (Layer S/H) and Rollback Runbook
 
 **Type:** operational runbook
-**Target release:** the certified **Layer S/H** tag **`v2.4.0`** — the merge of the
+**Target release:** the certified **Layer S/H** tag **`v2.4.3`** — the merge of the
 `feat/auto-force-finalize` release fixes into `feat/view-change` (S and H ship together in
-this cutover). **Freeze the tag before publishing**: `package.json.version` must match it
+this cutover), followed by the R25–R32 force-finalize transport and catch-up recovery
+fixes. **Freeze the tag before publishing**: `package.json.version` must match it
 exactly, because the G-1 census reads `/version` and `NODE_STATUS`.
 **From:** branch/line `new_net` (what mainnet runs today, halted) **plus** the intervening
 consensus work — see the companions below
@@ -125,14 +126,14 @@ with no operator action and no env var.
 ```bash
 # 1. Freeze the reviewed tip as an immutable tag (do NOT reuse an existing tag)
 git checkout <reviewed-commit>
-git tag -a v2.4.0 -m "Layer S/H consensus release (H_S=13325000, H_strict=13400000)"
-git push origin v2.4.0
+git tag -a v2.4.3 -m "Layer S/H consensus release (H_S=13325000, H_strict=13400000)"
+git push origin v2.4.3
 
 # 1b. The release MUST carry its own version: the census reads /version and
 #     NODE_STATUS (src/p2p.js → package.json), so package.json.version must match
 #     the tag. A hardcoded/stale version made two releases indistinguishable.
 node -e 'const v=require("./package.json").version; console.log("package.json version:",v)'
-# expected: the tag without the leading v (e.g. 2.4.0)
+# expected: the tag without the leading v (e.g. 2.4.3)
 
 # 2. Confirm the heights are still in the future and the economy fork is absent
 node -e 'global.logr=new Proxy({},{get:()=>()=>{}});global.cache={state:{}};
@@ -145,7 +146,7 @@ console.log("S:",s.skipRecording,s.skipStrict,s.haltBreaker,"| H:",h.skipStrict,
 # 3. Quality gates on the tagged tree (same as CI)
 npm ci
 npm run lint
-npm test                              # full assert-only registry in test/run.js (38 suites on this tree), all green
+npm test                              # full assert-only registry in test/run.js (50 suites on this tree), all green
 node test/run.js schedule-determinism consensus-invariants block-rank schedule-persist leader-health skip-attestation
 ```
 
@@ -209,7 +210,7 @@ mkdir -p state                                          # vote_state.json + sche
 # --- Cutover (window, all operators, chat open) ---
 # 1. Stop every node (no node may remain on the old code for the resume)
 # 2. Checkout the frozen tag, install, verify
-git fetch --all --tags && git checkout v2.4.0
+git fetch --all --tags && git checkout v2.4.3
 npm ci
 git describe --tags              # must equal the coordinator's tag
 npm test                         # green
@@ -349,7 +350,7 @@ quorum on every block without being able to refuse one.
 
 ```bash
 curl -s localhost:3001/count                     # head ADVANCING past 13,320,067
-curl -s localhost:3001/version                   # {"version":"2.4.0"} — IDENTICAL on every node
+curl -s localhost:3001/version                   # {"version":"2.4.3"} — IDENTICAL on every node
 curl -s localhost:3001/block/$((H+1)) | grep -o '"phash":"[^"]*"'   # = hash of H
 curl -s localhost:3001/schedule | jq             # epoch/set/standbys/jailed present
 curl -s localhost:3001/consensus | jq            # eligible, quorum, jail[], lastSkips[]

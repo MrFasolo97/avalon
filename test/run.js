@@ -27,6 +27,7 @@ const tests = [
     'pending-blocks.js',
     'force-finalize-fetch.js',
     'halt-breaker.js',
+    'ff-eligible-votes.js',
     'consensus-endpoints.js',
     'schedule-endpoint.js',
     'block-rank.js',
@@ -44,6 +45,10 @@ const tests = [
     'state-snapshot.js',
     'p2p-rollback-integration.js',
     'recover-retry.js',
+    'recover-buffer-deadlock.js',
+    'recover-stale-pending.js',
+    'recover-caught-up.js',
+    'recover-buffer-drain.js',
     'mine-block-cap.js',
     'rollback-checkpoint-gap.js',
     'rollback-no-double-apply.js',
@@ -52,7 +57,9 @@ const tests = [
     'rollback-rebuild-mongo.js',
     'rollback-marker-crash.js',
     'commit-hash.js',
-    'vote-proof-wiring.js'
+    'vote-proof-wiring.js',
+    'force-finalize-relay.js',
+    'image-sharp.js'
 ]
 
 let failed = 0

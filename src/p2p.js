@@ -683,7 +683,52 @@ let p2p = {
         // re-schedules itself after the staggered QUERY_BLOCK batch, so a
         // second entry while a batch is in flight would queue duplicates.
         if (p2p._recoverTicking) return
-        if (Object.keys(p2p.recoveredBlocks || {}).length + (p2p.recoveringBlocks || []).length > max_blocks_buffer) return
+        // R27: a saturated replay buffer must RE-ARM, not abandon.
+        //
+        // This used to be a bare `return`. Nothing re-arms recovery afterwards:
+        // `refresh()` returns early while `p2p.recovering` is truthy and nothing
+        // is stalled, and this path returns before any request is marked pending,
+        // so `oldestStalledRequest()` stays null. The node then never asks for a
+        // block again — permanently, silently.
+        //
+        // Observed on the 2026-12-08 drill run: standby1/standby2 froze at 131
+        // while the network reached 361, with a healthy socket, a correct peer
+        // view and one candidate in possBlocks. No "Recovery stalled" line,
+        // because no request was ever considered pending.
+        if (Object.keys(p2p.recoveredBlocks || {}).length + (p2p.recoveringBlocks || []).length > max_blocks_buffer) {
+            // R32: a full buffer is not a reason to wait — it is a reason to
+            // DRAIN. If we already hold `head+1`, applying it is free and it
+            // unblocks the whole contiguous run (each successful apply chains to
+            // the next one at the end of addRecursive).
+            //
+            // Without this the node deadlocks: the buffer fills during the first
+            // catch-up, `recover()` returns here before advancing the cursor, so
+            // `head+1` is never requested, so it never arrives, so nothing is ever
+            // applied and the buffer never shrinks. Measured on miner5 in the
+            // 2026-12-09 run: frozen at 103 while the network was at 260, 41
+            // "Recovery buffer full" retries, and `query block #104` never once
+            // logged.
+            const nextHeight = chain.getLatestBlock()._id + 1
+            if (p2p.recoveredBlocks && p2p.recoveredBlocks[nextHeight]) {
+                const now = Date.now()
+                if (!p2p._drainAt || now - p2p._drainAt > 1000) {
+                    p2p._drainAt = now
+                    logr.debug('Recovery buffer full (' + max_blocks_buffer
+                        + '): draining contiguous block #' + nextHeight)
+                    p2p.addRecursive(p2p.recoveredBlocks[nextHeight])
+                    return
+                }
+            }
+            if (!p2p.recoverRetryTimeout) {
+                logr.debug('Recovery buffer full (' + max_blocks_buffer + '), retrying shortly')
+                p2p.recoverRetryTimeout = setTimeout(function() {
+                    p2p.recoverRetryTimeout = null
+                    p2p.recover()
+                }, RECOVER_BLOCK_TIMEOUT)
+                if (p2p.recoverRetryTimeout.unref) p2p.recoverRetryTimeout.unref()
+            }
+            return
+        }
         if (!p2p.recovering) {
             p2p.recovering = chain.getLatestBlock()._id
             events.emit('recover-start', 'info', { head: p2p.recovering })
@@ -700,6 +745,10 @@ let p2p = {
         // The timeout therefore looks at EVERY pending height, not just the last
         // one sent: the oldest unanswered request is the real stall.
         const head = chain.getLatestBlock()._id
+        // R28: drop entries for heights we already applied. They can never be a
+        // stall, and leaving them in place made `hasPendingAbove()`-style checks
+        // believe recovery was busy when it was not.
+        p2p.prunePendingRequests(head)
         const stalledAt = p2p.oldestStalledRequest(head, RECOVER_BLOCK_TIMEOUT)
         if (stalledAt !== null) {
             p2p.clearPendingRequest(stalledAt)
@@ -767,6 +816,26 @@ let p2p = {
     clearPendingRequest: (height) => {
         if (p2p.pendingRequests) p2p.pendingRequests.delete(height)
     },
+    // R28: is there an outstanding request for a height we have NOT applied yet?
+    //
+    // Entries at or below the head are finished business — the block arrived and
+    // was applied (possibly through gossip, so its BLOCK reply was never seen
+    // and the entry was never cleared). They must not be mistaken for work in
+    // progress: `oldestStalledRequest()` ignores them, so a caller that treats
+    // "map is non-empty" as "recovery is busy" waits forever.
+    hasPendingAbove: (head) => {
+        if (!p2p.pendingRequests) return false
+        for (const height of p2p.pendingRequests.keys())
+            if (height > head) return true
+        return false
+    },
+    // R28: drop the entries that can no longer be a stall, so the map reflects
+    // only real outstanding work.
+    prunePendingRequests: (head) => {
+        if (!p2p.pendingRequests) return
+        for (const height of Array.from(p2p.pendingRequests.keys()))
+            if (height <= head) p2p.pendingRequests.delete(height)
+    },
     // The oldest still-missing height above the local head whose request has
     // aged past `timeout`, or null when nothing is stalled. Heights at or below
     // the head are already applied, so they are not a stall any more.
@@ -793,7 +862,24 @@ let p2p = {
         // only lets the watchdog kick it again.
         const recoveryStalled = p2p.oldestStalledRequest(
             chain.getLatestBlock()._id, RECOVER_BLOCK_TIMEOUT) !== null
-        if (p2p.recovering && !force && !recoveryStalled) return
+        // R27: `recovering` alone must not veto the watchdog. A recovery that is
+        // not making progress and has NO request in flight is abandoned, not
+        // "slow": nothing will ever call recover() again. Treat that state as
+        // stalled so the watchdog re-arms it. Without this, the buffer-full path
+        // (which returns before marking any request pending) left the node
+        // stranded forever with no timer and no log.
+        //
+        // R28: a pending entry for a height we ALREADY applied is not "in
+        // flight". `oldestStalledRequest()` skips those heights, so they never
+        // expire, and counting them as in-flight made the watchdog return every
+        // tick while the node sat behind its peers. Observed on the 2026-12-09
+        // run: bootstrap frozen at 246 with three peers at 247, zero QUERY_BLOCK
+        // lines in 30 minutes. Only outstanding heights above the head keep a
+        // recovery alive.
+        const headNow = chain.getLatestBlock()._id
+        const inFlight = p2p.hasPendingAbove(headNow)
+        const abandoned = !!p2p.recovering && !inFlight && !p2p._recoverTicking
+        if (p2p.recovering && !force && !recoveryStalled && !abandoned) return
         const head = chain.getLatestBlock()._id
         if (p2p.lastRefreshHead !== head) {
             p2p.lastRefreshHead = head
@@ -805,6 +891,7 @@ let p2p = {
         // node stuck 1 block behind (e.g. after a partition heal) never
         // recovered and the whole chain stayed frozen behind it.
         const stalled = (Date.now() - (p2p.headChangedAt || Date.now())) > 4 * config.blockTime
+        let catchUpStarted = false
         for (let i = 0; i < p2p.sockets.length; i++)
             if (p2p.sockets[i].node_status
             && p2p.sockets[i].node_status.origin_block === config.originHash) {
@@ -814,9 +901,34 @@ let p2p = {
                         + (ahead > head + 10 ? '' : ' (local head stalled at ' + head + ')'))
                     p2p.recovering = head
                     p2p.recover()
+                    catchUpStarted = true
                     break
                 }
             }
+        // R30: clear a stale `recovering` marker when there is nothing left to
+        // catch up on.
+        //
+        // `recover()` is the only place that sets `recovering = false`, and it is
+        // only reached when a peer is ahead. Once the node is level with its
+        // peers there is no catch-up to start and no completion branch to run, so
+        // the stale value stays forever. Both block producers then refuse
+        // (`main.js` skips `minerWorker()` while `p2p.recovering` is set, and
+        // `minerWorker` itself returns early).
+        //
+        // The node goes completely silent until restarted. Observed on the
+        // 2026-12-09 run: miner1/miner3/miner4 stopped logging at 11:46 with the
+        // chain frozen at 321, and `docker restart miner1` resumed it at once.
+        //
+        // Guarded on "nothing in flight" so a genuinely running recovery is never
+        // cancelled from here.
+        if (!catchUpStarted && p2p.recovering
+            && !p2p.hasPendingAbove(head) && !p2p._recoverTicking) {
+            logr.debug('Recovery finished: level with peers at #' + head
+                + ', clearing the recovering marker')
+            p2p.recovering = false
+            p2p.pendingRequests = null
+            chain.markCatchUp()
+        }
     },
     // Ask every peer for a fresh NODE_STATUS so `node_status.head_block` is not a
     // stale handshake snapshot. The random is the socket's challenge hash, which

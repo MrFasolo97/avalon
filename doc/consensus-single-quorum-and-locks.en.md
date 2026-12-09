@@ -480,6 +480,38 @@ It does not make 5 validators fault-tolerant to 2 failures, because no protocol 
 
 ---
 
+## 6.1 Force-finalize transport defects (R22–R25, 2026-12-08)
+
+Four defects in the `t:7` / `t:8` path, none of which changes quorum, ranking or
+finality. They are transport-level: they made a round fail to *converge*, which
+looked like a lost quorum. Found by driving G12 on a genuine star topology (each
+miner peers only with the hub), where the fan-in is N rather than 1.
+
+| ID | Defect | Effect | Fix |
+|---|---|---|---|
+| R22 | `_forceFinalize()` broadcast `t:7` outside the `getActiveLeaderKey()` guard that gated its own vote bookkeeping | Observers/standbys proposed rounds they could not sign; receivers dropped them as "wrong FF signature" | Both broadcast sites require the key |
+| R23 | `requestForceFinalizeBlocks()` was called only inside `if (!hash)` | A node holding one candidate never asked for the others; a 2-vs-3 split at one height could never reach 4/5 | Called on every proposal; fetcher is idempotent |
+| R24 | `t:7` deduped by signature via a 120 s cache | Proposal body is stable per height, so every retry was byte-identical: retries after the first ~600 ms were discarded and the round could not recover | Cache removed |
+| R25 | Relay echoed the proposal to the socket it arrived on; votes for a non-local block were dropped without a fetch | 137,831 rate-limit hits + 23 socket closes in 5 min (echo ping-pong); with the echo gone, a split vote froze the chain permanently | Record the signature in `sentUs` as `t:6` does; issue a targeted `FF_FETCH` for the voted hash |
+| R26 | `FF_FETCH` was broadcast but only the requester's sockets receive it; `FF_BLOCK` answered only the asking socket | In a star the hub cannot serve a candidate held by a sibling, and the holder cannot answer: 1136 `FF_FETCH_SERVE miss`, `FF_BLOCK recv` = 0 on every node, chain frozen with each node on a different candidate | Relay the request and the answer to the node's other sockets, deduped per `(height, hash)` over a 20 s TTL with a bounded map |
+| R27 | A saturated replay buffer returned without re-arming recovery | Nothing re-armed it: the branch returns before any request is marked pending, so the stall detector never fired and the node never asked for another block | Re-arm a bounded retry (`recoverRetryTimeout`) instead of returning silently |
+| R28 | `refresh()` counted a pending entry for an already-applied height as "in flight" | The entry never expires (the block arrived by gossip), so `recoveryStalled` stayed false while `inFlight` stayed true: every branch said "nothing to do" and the watchdog returned on every tick. Zero `QUERY_BLOCK` in 30 min | `hasPendingAbove(head)` counts only heights above the head; `recover()` prunes the rest |
+| R29 | The FF vote guard filtered on `activeLeaders()` while the quorum divided by `eligibleLeaders()` | Under `lastTurn` the sets diverge at an epoch boundary (1 vs 5), so a round demanded 4 votes and discarded every one not from that single node: `FF drop miner3: not in actives [miner2]`, chain frozen at 60 | Guard uses `eligibleLeaders()` unconditionally — equivalent by construction in legacy mode. Same alignment for `qcEligible()` and the `possBlocks` capacity |
+| R30 | `recovering` was never cleared once the node caught up | `recover()` only clears it when a peer is ahead; level with the peers, both branches are skipped and the marker stays forever. Both block producers gate on it, so the node goes completely silent until restarted | `refresh()` clears a stale marker when level with peers and nothing is in flight, then `markCatchUp()` |
+| R31 | The skip attestation was enforced during replay | `expectedSkips` derives from `leaderLadder()`, which embeds node-local `recentBlocks` and epoch schedule — a catching-up node computes a different ladder and hard-rejects the block it is trying to reach. miner4 frozen at 313 while the network was at 588 | `{ replay: true }` on the `addRecursive` path makes a mismatch a warning; hash, signature and state execution are still verified, and live blocks stay strict |
+| R32 | A full replay buffer re-armed a retry but never drained | With the buffer full, `recover()` returns before advancing the cursor, so `head+1` is never requested and nothing is applied: miner5 frozen at 103 vs 260, 41 retries, `query block #104` never logged | When full and `head+1` is held, apply it; the apply path chains the contiguous run, rate-limited to 1/s |
+
+R25 is the instructive one: the echo loop was *masking* the missing fetch by
+re-delivering every candidate until it arrived by brute force. Removing the loop
+alone turned a passing G12 into a deterministic failure at height 125 — the hub
+held one candidate while four nodes voted another and never asked for it. Neither
+defect is visible in a full-mesh testnet, where fan-in is 1.
+
+`requestForceFinalizeBlocks()` also gained a 1 s window keyed on `height:hash`.
+Keying it on the height alone would suppress a request for a different candidate
+at the same height, which is exactly the multi-producer case the function exists
+for.
+
 ## 7. S1′ single-vote / one-candidate-per-round — implementation status (2026-11-04)
 
 Two variants were implemented in `src/consensus.js`, both gated by the **chain

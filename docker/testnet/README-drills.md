@@ -83,6 +83,37 @@ curl -s http://localhost:3201/schedule | jq
 | G11 | 2 leaders killed in the same round | `docker kill` two miners | after ~21s the haltBreaker runs a recovery round with 3/3 unanimity |
 | G12 | 3 leaders killed, HALT_BREAKER=0 on all nodes | like G11 with the env off | deterministic halt (no sub-quorum fallback), restarting the leaders resumes once the 2/3 FF quorum is back. Two modes: `AUTO_ROLLBACK=0` on leaders by default (mainnet parity), or `LEADER_AUTO_ROLLBACK=1` to also exercise automatic rejoin — see `doc/mainnet-deployment-and-rollback.md` §7.2 |
 | G13 | Scheduled leader killed, then restarted stale | `docker kill` the leader; let a backup fill the slot; `docker start` it | no competing block at that height, network agrees (F8 fork regression) |
+| G14 | Slow leader + view change, single-vote enforced | needs `docker-compose.drills-single-vote.yml` | clean view change, no FF, no halt breaker |
+
+## What the suite runs — and what it does not
+
+`run-all-drills.sh` runs **twelve** drills on the default drills stack:
+
+```
+fast : G1 G5 G6 G7 G8 G9 G10 G11 G13
+long : G2 G3 G4            (only with --long)
+```
+
+Two drills need a **different compose overlay** and are deliberately excluded, so
+that a failure inside the suite always means something about the code:
+
+| Drill | Overlay | Run with |
+|---|---|---|
+| G12 | `docker-compose.drills-halt-breaker-off.yml` (HALT_BREAKER=0 everywhere; would break G10/G11) | `bash G12-halt-breaker-off.sh` |
+| G14 | `docker-compose.drills-single-vote.yml` (`singleVote=true`) | `bash G14-slow-leader-view-change.sh` |
+
+Before the exclusion, G14 was in the fast list and failed on every run with
+`G14 requires singleVote=true` — a guaranteed failure unrelated to the code,
+which made a clean "N/N passed" unreachable by construction.
+
+For a reproducible run from a known-clean state, use `reset-and-run.sh`: it
+tears the project down, verifies 0 containers / 0 volumes, starts it **once**,
+waits for setup, checks that every node is on the compose network and within 3
+blocks of the bootstrap, verifies no leader is jailed or absent, and only then
+runs the suite. Doing those steps by hand has repeatedly produced environments
+where a node was off-network (`dns lookup failed for bootstrap`) or where
+`leaderHealth` carried streaks from hours of earlier drills, and the resulting
+failures said nothing about the code.
 
 ## Stop everything
 
@@ -94,9 +125,279 @@ docker compose -p avalon-drills \
 
 ## Notes
 
-- Layer S/H is active from block **100** (`patch-config-testnet.js`).
+- Layer S/H is active from block **10** (`scripts/patch-config-testnet.js`,
+  overridable with `LAYER_SH_HEIGHT`).
 - `ADMIN_ALLOW_ANONYMOUS=1` allows token-less `/mineBlock` locally only.
 - `leaderHealth` state is rebuildable from the blocks; `/consensus` exposes it live.
+- The force-finalize path logs at `cons` level, so a drill run shows it without
+  `DEBUG`: `FF skip <h>` (why a round never started), `FF_FETCH requesting … [hashes]`,
+  `FF_FETCH_SERVE miss …` (a peer asked for a block we do not hold),
+  `FF_BLOCK recv/drop …`, `FF drop <peer>: …` (why a vote did not count) and
+  `FF retry n/4 in <ms>`. A rate-limit warning now carries `t=`, `count/max` and the
+  window, so the offending message type is identifiable.
+
+## Force-finalize relay and candidate fetch (R22–R25)
+
+Four defects in the `t:7` / `t:8` path, all found by driving G12 on a real star
+topology (every miner peers only with the hub). They are listed in the order they
+were exposed, because each one hid the next.
+
+**R22 — a node without an active leader key proposed anyway.** The vote
+bookkeeping in `_forceFinalize()` was gated on `getActiveLeaderKey(ownName)`, but
+the `t:7` broadcast sat *outside* that guard. Observers and standbys therefore
+proposed rounds they could not validly sign; every receiver verified the
+signature against an undefined key and dropped it as "wrong FF signature" — pure
+noise that also consumed per-socket message budget. Both broadcast sites
+(`_forceFinalize()` and the retry in `_resolveForceFinalize()`) now require the
+key.
+
+**R23 — candidates were fetched only when the node held none.** The
+`requestForceFinalizeBlocks()` call lived inside `if (!hash)`, so a node that
+already held *one* of a sender's candidates never asked for the rest. Two
+producers at one height split the fleet permanently: 2 nodes on `17a0855b`,
+3 on `fb66e39f`, and neither side could reach the 4/5 quorum. Every retry
+reproduced the same split because nobody ever learned about the other candidate
+(`FF_FETCH` stayed at 0 for the whole round). The call now runs on every
+proposal, and the fetcher is idempotent.
+
+**R24 — the proposal was deduped by signature.** The `t:7` body is
+`{height, hashes, timestamp}`, all stable for a given height, so every retry
+re-broadcasts a byte-identical message with an identical signature. The 120 s
+`ff_amplify_seen` cache swallowed every retry but the first, so a round whose
+votes did not all arrive within the first ~600 ms could never recover. The
+cache and its sweeper are removed.
+
+**R25 — the relay echoed a proposal back to its sender.** Two coupled defects,
+both measured:
+
+1. *Echo loop.* The `FORCE_FINALIZE` branch relayed with `broadcastNotSent()` but
+   never recorded the signature on the receiving socket. `sentUs` is populated
+   only by the `BLOCK_CONF_ROUND` (`t:6`) branch, so for `t:7` it stayed empty,
+   `broadcastNotSent()` skipped nobody, and the proposal went straight back out
+   to the socket it arrived on. Two peers ping-ponged the same signed message
+   indefinitely: **137,831** "rate limit exceeded" lines and 23 socket closes in
+   five minutes of G12, with re-handshakes and the flood repeating on every
+   reconnect. The fix records the signature exactly as `t:6` already does, so the
+   echo is suppressed while a byte-identical *retry* is still processed and
+   counted (R24 keeps working).
+2. *Vote for a block we do not hold.* With the echo gone, a pre-existing gap
+   became fatal: `handleForceFinalizeProposal()` dropped a vote whose block was
+   not local (`FF drop: no local block for …`) without ever asking for it. The
+   echo loop had been masking this by brute-force re-delivering candidates.
+   G12 froze at height 125 in both runs after the echo fix: the hub held
+   `257549d6` while four nodes voted `b4a5085c`, and the hub never requested it.
+   The handler now issues a targeted `FF_FETCH` for that single hash before
+   dropping the vote.
+
+`requestForceFinalizeBlocks()` also gained a 1 s window keyed on
+`height:hash` — **not** on the height alone. In a star topology the hub receives
+the same proposal from every miner in the same millisecond, so N identical
+fetches fired at once (three identical `FF_FETCH [fe0e4186]` at
+`12:38:55.168`). Keying the window on the height would suppress a request for a
+genuinely different candidate at the same height, which is the exact case the
+function exists for.
+
+Diagnostics added so this path is no longer blind at drill log level:
+`FF skip <h>: …` (both `_forceFinalize` bail-outs), `FF_FETCH requesting … [hashes]`,
+`FF_FETCH_SERVE miss …`, `FF_BLOCK recv/drop …`, and the rate-limit warning now
+carries `t=`, `count/max` and the window — without the message type it was
+impossible to tell *which* type saturated the counter.
+
+Regression coverage: `test/force-finalize-relay.js` (echo suppression, retries
+still processed, `sentUs` bookkeeping) and `test/force-finalize-fetch.js`
+(per-hash coalescing, a different hash at the same height still fetched, window
+expiry).
+
+### R26 — candidate delivery does not cross the hub
+
+Found on the 2026-12-08 full-matrix run, and it is the delivery asymmetry a star
+topology creates — not a dedupe problem.
+
+`FF_FETCH` is *broadcast* by the requester, but a broadcast only reaches the
+requester's own sockets. In a star that is the hub alone. So when the hub does not
+hold the requested candidate and the holder is a **sibling** (also connected only
+to the hub), nobody who receives the request can serve it, and the request dies at
+the hub. The mirror image applies to the answer: `FF_BLOCK` is sent only on the
+socket that asked, so a holder that is not the requester's peer cannot answer
+either.
+
+Measured during the run (height 142, hub does not hold the candidate):
+
+```
+hub:       1136  FF_FETCH_SERVE miss
+all nodes:    0  FF_BLOCK recv
+nodes:        each held a different candidate, chain frozen at 141
+```
+
+It was invisible in G12, which passed only because the round happened to converge
+through the proposals themselves; every node's `FF_BLOCK recv` counter was 0.
+
+Fix: `relayForceFinalizeFetch()` forwards a request we cannot serve to our other
+sockets, and `relayForceFinalizeBlock()` forwards an answer to our other sockets.
+Both are deduped per `(height, hash)` / hash over a 20 s TTL with a bounded map,
+so a relay cannot ping-pong and the memory cannot grow on a long-running node.
+`FF_FETCH_SERVE miss` remains logged, now followed by `FF_FETCH relay …` when the
+request is forwarded.
+
+This is the same gap `NEW_BLOCK` had (R17 relay) and the same class of bug: a
+handler that assumes full-mesh delivery.
+
+### R27 — a stuck node never resumes catching up
+
+Found while investigating the G13 failure on the 2026-12-08 matrix run:
+`standby1` and `standby2` sat at height **131** while the network reached **361**.
+Both had a healthy socket, a correct peer view (`/peers` reported the hub at 361)
+and a candidate sitting in `possBlocks` — they simply never asked for a block
+again.
+
+The cause is a silent dead end in `recover()`:
+
+```js
+if (keys(recoveredBlocks).length + recoveringBlocks.length > max_blocks_buffer) return
+```
+
+That `return` abandoned recovery **permanently**. Nothing re-arms it afterwards:
+- the branch returns *before* any request is marked pending, so
+  `oldestStalledRequest()` is `null` and the stall detector cannot fire;
+- `refresh()` bailed out early while `p2p.recovering` was truthy, so the watchdog
+  never kicked it either.
+
+The node therefore stayed behind for good, with no error and no log line — which
+is why it looked like a network problem rather than a local one.
+
+Fix, two parts:
+
+1. a saturated buffer now **re-arms** a bounded retry
+   (`recoverRetryTimeout`, one per node) instead of returning silently;
+2. `refresh()` treats "`recovering` set, nothing in flight, no batch ticking" as
+   an **abandoned** recovery rather than a slow one, and re-arms it.
+
+Regression coverage: `test/recover-buffer-deadlock.js`. Two of its three cases
+fail against the old code, so the suite genuinely pins the behaviour.
+
+### R28 — a stale pending request silences the watchdog
+
+Same investigation, second dead end in `refresh()`:
+
+```js
+const inFlight = pendingRequests && pendingRequests.size > 0
+const abandoned = !!recovering && !inFlight && !_recoverTicking
+if (recovering && !force && !recoveryStalled && !abandoned) return
+```
+
+A pending entry for a height already applied is never cleared — the block arrived
+through gossip, so its `BLOCK` reply was never seen. `oldestStalledRequest()`
+skips those heights (`if (height <= head) continue`), so `recoveryStalled` stays
+false, while the entry keeps `inFlight` true and therefore `abandoned` false.
+Every branch says "nothing to do" and the watchdog returns on every tick.
+
+Observed: bootstrap frozen at 246 with three peers at 247 and **zero**
+`QUERY_BLOCK` lines in 30 minutes.
+
+Fix: `hasPendingAbove(head)` counts only heights above the head, and `recover()`
+prunes entries at or below it. Regression coverage:
+`test/recover-stale-pending.js` (3 of 4 cases fail against the old code).
+
+### R29 — the FF vote guard used a different set than the quorum
+
+`_getQuorumThreshold()` divides by `eligibleLeaders()`, but the proposal handler
+filtered votes on `activeLeaders()`. Under `quorumEligibility = 'lastTurn'` the
+two diverge at an epoch boundary: `activeLeaders()` is derived from the recent
+blocks, and right after the master leaves the rotation those are all master
+blocks, so it returns only the scheduled leader.
+
+At height 60 the run showed:
+
+```
+activeLeaders()  = ['miner2']     ← the vote guard
+quorumThreshold  = 4              ← counted over eligibleLeaders() = 5
+```
+
+A round therefore demanded 4 votes and discarded every one that did not come
+from that single node — `FF drop miner3: not in actives [miner2]` in a loop, chain
+frozen at 60. **Confirmed pre-existing** by stashing this branch's changes and
+reproducing the identical stall on the untouched code.
+
+Fix: the guard uses `eligibleLeaders(message.d.height)` unconditionally. That is
+equivalent to the legacy behaviour by construction — under
+`quorumEligibility !== 'lastTurn'` the function returns `activeLeaders()`
+unchanged — so the scope is exact without a duplicated branch. The quorum log
+now reports the same denominator it counts over.
+
+Regression coverage: `test/ff-eligible-votes.js`. Against the old code the guard
+accepts 0 of 4 eligible votes instead of 4.
+
+### R30 — `recovering` is never cleared once the node catches up
+
+`recover()` is the only place that sets `p2p.recovering = false`, and it is only
+reached when a peer is **ahead**. Once the node is level with its peers there is
+no catch-up to start and no completion branch to run, so the stale value stays
+forever. Both block producers then refuse:
+
+```
+main.js  : if (stale && !p2p.recovering && !chain.workerPending) minerWorker()
+chain.js : minerWorker: if (p2p.recovering) return
+```
+
+The node goes **completely silent** — no mining, no watchdog, no log line — until
+restarted.
+
+Observed on the 2026-12-09 run: miner1/miner3/miner4 stopped logging at 11:46
+with the chain frozen at 321, while miner2 kept running but yielded to a phantom
+candidate under the one-proposer rule. `docker restart miner1` resumed production
+immediately (321 → 325), which is the signature of corrupted local state rather
+than a network problem.
+
+Fix: `refresh()` clears a stale marker once the node is level with its peers and
+nothing is in flight, then calls `markCatchUp()`. Verified that `markCatchUp()`
+fires once, not once per tick, so the 15 s stale-head grace window does not renew
+and starve the leaders.
+
+Regression coverage: `test/recover-caught-up.js` (2 of 4 cases fail against the
+old code).
+
+### R31 — the skip attestation cannot be adjudicated during replay
+
+`expectedSkips` is derived from `leaderLadder()`, which embeds the epoch schedule
+**and** the last `config.leaders` entries of `chain.recentBlocks` — both
+node-local. A node that is catching up rebuilds its head one block at a time, so
+its ladder for the height it is replaying is not the one the producer used.
+
+With `skipStrict: true` (active on the testnet from block 10) the mismatch is a
+hard reject, which is a permanent stall: the node refuses the very block it is
+trying to reach.
+
+Observed right after G6 recreated two nodes with libfaketime: miner4 froze at 313
+while the network was at 588, logging `invalid block skips at 314 (mismatch)` and
+`Recover attempt #N` without ever advancing.
+
+Fix: `validateAndAddBlock(block, revalidate, cb, { replay: true })` marks the
+replay path (`p2p.addRecursive`), and there a skip mismatch is a warning rather
+than a rejection. Replay is not the safety authority — the block already carries
+a quorum of COMMITs, and its hash, signature and state execution are still
+verified. Live blocks stay strict, where the ladder **is** authoritative.
+
+### R32 — a full replay buffer must drain, not just retry
+
+R27 armed a retry when the replay buffer saturated, which removed the silence but
+not the deadlock: with the buffer full, `recover()` returns **before** advancing
+the cursor, so `head+1` is never requested, so it never arrives, so nothing is
+ever applied and the buffer can never shrink.
+
+Observed on miner5 in the 2026-12-09 run: frozen at 103 while the network reached
+260, 41 `Recovery buffer full (100)` retries, and `query block #104` never logged
+once.
+
+Fix: when the buffer is full and `head+1` is already held, apply it. The apply
+path chains into the next contiguous block, so a single call drains the run; a
+1 s rate limit keeps `recover()` from spinning on the same height.
+
+Field result: miner5 went 103 → 1295 in about a minute, logging
+`Recovery buffer full (100): draining contiguous block #314`, and all 8 nodes
+converged at 1299.
+
+Regression coverage: `test/recover-buffer-drain.js` (3 of 4 cases fail against
+the old code).
 
 ## Drill results (run 2026-12-04 — v2.4.0 + liveness fixes, 14/14 PASS)
 

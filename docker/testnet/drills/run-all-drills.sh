@@ -7,6 +7,16 @@
 # (docker-compose.drills-halt-breaker-off.yml), which would break G10/G11 (they
 # assert the breaker fires). Run G12 separately on a breaker-off stack:
 #   bash G12-halt-breaker-off.sh
+#
+# NOT included: G14-slow-leader-view-change.sh. It requires
+# `singleVote=true` in the chain config, which is only present on a stack
+# created with docker-compose.drills-single-vote.yml. Running it on the default
+# stack always failed with "G14 requires singleVote=true" — a guaranteed FAIL
+# that had nothing to do with the code under test, and that made a clean
+# "N/N passed" unreachable by construction. Run it separately:
+#   LAYER_SH_SINGLE_VOTE=1 docker compose -f docker-compose.yml \
+#       -f docker-compose.drills.yml -f docker-compose.drills-single-vote.yml up -d
+#   bash G14-slow-leader-view-change.sh
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,6 +28,9 @@ if [ "${1:-}" = "--long" ]; then
     LONG=true
 fi
 
+# Every drill here must run on the DEFAULT drills stack. Anything that needs a
+# different compose overlay is run separately (G12, G14) so that a failure in
+# this suite always means something about the code.
 FAST_DRILLS=(
     G1-one-leader-down-60-blocks.sh
     G5-network-partition.sh
@@ -28,7 +41,6 @@ FAST_DRILLS=(
     G11-halt-breaker-recovery.sh
     G13-stale-leader-restart.sh
     G9-old-node.sh
-    G14-slow-leader-view-change.sh
 )
 
 LONG_DRILLS=(

@@ -52,7 +52,7 @@ pass "Backup filled the slot at #$slot_height while $VICTIM was down"
 # still be an in-flight candidate on peers rather than a finalised head.
 log "Restarting $VICTIM from its stale view"
 docker start "$VICTIM" >/dev/null 2>&1 || fail "could not restart $VICTIM"
-wait_node_synced "$VICTIM" 200 || true
+wait_node_synced "$VICTIM" 200 || fail "$VICTIM did not catch up within 200s after restart (a slow catch-up is NOT a fork)"
 
 # The whole network must be advancing again, then every node must agree.
 settle_testnet 240 || true

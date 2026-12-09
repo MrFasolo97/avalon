@@ -53,6 +53,6 @@ else
 fi
 
 start_nodes "$VICTIM"
-wait_node_synced "$VICTIM" 150 || true
+wait_node_synced "$VICTIM" 150 || fail "$VICTIM did not catch up within 150s after restart (a slow catch-up is NOT a fork)"
 verify_statehash_match avalon-drills-bootstrap avalon-drills-miner1 avalon-drills-miner2 avalon-drills-miner3 avalon-drills-miner4 avalon-drills-miner5
 print_leader_health

@@ -106,6 +106,11 @@ restore
 # head and verify_chain_agreement would race against the recovery.
 settle_testnet 240 || true
 for v in "$SKEW_PLUS" "$SKEW_MINUS"; do wait_node_synced "$v" 120 || true; done
+# The `|| true` above is deliberate, unlike the same pattern elsewhere: under a
+# skewed clock a node can legitimately hold blocks in the pending queue, so its
+# head height trails. `verify_chain_agreement` below is the real check and is
+# alignment-free, so a slow node is not a fork here. Everywhere else a sync
+# timeout is a genuine failure and must be reported as such.
 
 # No peer ban / no divergence: the skewed nodes must catch up and agree.
 # Use the alignment-free block-hash check: with a skewed clock a node can hold

@@ -64,6 +64,6 @@ fi
 pass "Jailed victims excluded from the eligible set ($eligible_names)"
 
 start_nodes "${VICTIMS[@]}"
-for v in "${VICTIMS[@]}"; do wait_node_synced "$v" 200 || true; done
+for v in "${VICTIMS[@]}"; do wait_node_synced "$v" 200 || fail "$v did not catch up within 200s after restart (a slow catch-up is NOT a fork)"; done
 verify_statehash_match avalon-drills-bootstrap avalon-drills-miner1 avalon-drills-miner2 avalon-drills-miner3 avalon-drills-miner4 avalon-drills-miner5
 print_leader_health

@@ -183,7 +183,19 @@ Residual fixes landed with R37 after this measurement:
 - the `QUERY_BLOCK` disk path logs a read failure instead of dropping it
   silently;
 - `refresh()` logs `Recovery waiting on a slow apply of #N for Ns (head X)` once
-  per `RECOVER_BLOCK_TIMEOUT`, so a queued apply is visible.
+  per `RECOVER_BLOCK_TIMEOUT`, so a queued apply is visible;
+- block/state persistence is bounded with `maxTimeMS` (`PERSIST_MAX_MS`, default
+  30 s): a starved Mongo write fails and the recovery retry runs instead of
+  holding the serial apply queue. The retry resumes a same-hash E11000 (the
+  block was persisted but the flush was interrupted) and rejects a different
+  hash. `test/block-apply-serialization.js` covers both cases.
+
+A warm restart of a single miner over the same blocks shows the apply path is
+clean when the host is not in the cold-start storm: `submit -> start ->
+isValidNewBlock -> executed -> persist -> writeToDisk -> done` in 2–4 ms per
+block, and startup loaders take ~20 ms. The multi-minute gaps only appear with
+all eight nodes and the setup container starting at once (load ~21, Docker `up`
+15 min), which is why the `wait_synced` gate cannot be met in that window.
 
 ## 6. Regression coverage and checks
 

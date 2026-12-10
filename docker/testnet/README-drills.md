@@ -589,6 +589,11 @@ Fix, two sides:
    apply of #N for Ns (head X)` once per timeout. This is the one state where
    waiting (not re-requesting) is correct, so without the line the node is
    indistinguishable from a healthy catch-up while its head does not move.
+4. block and state persistence is bounded (`PERSIST_MAX_MS`, default 30 s). A
+   starved Mongo write now fails so the recovery retry can run, instead of
+   holding the serial apply queue for minutes. The retry is idempotent: a
+   duplicate insert at the SAME hash resumes the interrupted flush, while a
+   different hash is still rejected as a fork.
 
 The `wait_synced` gate and `/count` are correct and must not be relaxed: the gate
 correctly refused a matrix that would have measured twelve drills on nodes still

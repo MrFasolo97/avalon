@@ -26,6 +26,11 @@ if (process.env.SKIP_EARLY_CHECK_BLOCKS && typeof logr !== 'undefined')
     logr.warn('SKIP_EARLY_CHECK_BLOCKS is deprecated and ignored — set '
         + 'skipEarlyCheckBlocks in config.history instead (consensus parameter)')
 const max_batch_blocks = 10000
+// R37 follow-up: bound a block/state persist so a starved Mongo cannot wedge the
+// serial apply queue indefinitely. A received block that never finishes its
+// write keeps the whole chain behind it; aborting the operation lets the recovery
+// retry path run. The retry is idempotent (the duplicate insert is resumed below).
+const persistMaxMs = parseInt(process.env.PERSIST_MAX_MS || '30000', 10)
 
 class Block {
     constructor(index, phash, timestamp, txs, miner, missedBy, dist, burn, signature, hash, skips) {
@@ -574,11 +579,31 @@ let chain = {
                     logr.debug('block #' + block._id + ' already persisted — skipping duplicate insert')
                     cb(null, block); return
                 }
-                await db.collection('blocks').insertOne(block)
+                await db.collection('blocks').insertOne(block, { maxTimeMS: persistMaxMs })
             }
         } catch (e) {
-            logr.error('could not persist block #' + block._id + ': ' + e.message)
-            cb(e); return
+            // R37 follow-up: a bounded persist can time out AFTER the block insert
+            // succeeded, while the state flush is what was slow. The retry then
+            // re-inserts the same height; spinning on E11000 would never make
+            // progress. A duplicate at the SAME hash is the block we already
+            // stored, so resume the interrupted flush; a different hash is a fork.
+            if (e && e.code === 11000)
+                try {
+                    const existing = await db.collection('blocks').findOne(
+                        { _id: block._id }, { maxTimeMS: persistMaxMs, projection: { hash: 1 } })
+                    if (existing && existing.hash && block.hash && existing.hash === block.hash)
+                        logr.debug('block #' + block._id + ' already persisted — resuming the interrupted flush')
+                    else {
+                        logr.error('conflicting block at height ' + block._id + ' — refusing duplicate insert')
+                        cb(new Error('conflicting block at height ' + block._id)); return
+                    }
+                } catch (re) {
+                    cb(re); return
+                }
+            else {
+                logr.error('could not persist block #' + block._id + ': ' + e.message)
+                cb(e); return
+            }
         }
 
         // push cached accounts and contents to mongodb

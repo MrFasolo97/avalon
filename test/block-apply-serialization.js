@@ -100,6 +100,8 @@ async function main() {
     })
 
     let insertFails = false
+    let insertDuplicate = false
+    let existingHash = null
     let inserts = 0
     let flushFails = false
     let flushCalls = 0
@@ -109,10 +111,15 @@ async function main() {
         collection(name) {
             if (name === 'blocks')
                 return {
-                    findOne: async () => null,
+                    findOne: async () => existingHash ? { _id: 1, hash: existingHash } : null,
                     insertOne: async () => {
                         inserts++
                         if (insertFails) throw new Error('disk full')
+                        if (insertDuplicate) {
+                            const e = new Error('E11000 duplicate key')
+                            e.code = 11000
+                            throw e
+                        }
                     }
                 }
             return { updateOne: (q, u, o, cb) => { if (cb) cb(null) } }
@@ -147,6 +154,8 @@ async function main() {
         chain.recentTxs = {}
         chain.applyQueue = new SerialQueue()
         insertFails = !!opts.insertFails
+        insertDuplicate = !!opts.insertDuplicate
+        existingHash = opts.existingHash || null
         flushFails = !!opts.flushFails
         inserts = 0
         flushCalls = 0
@@ -219,6 +228,26 @@ async function main() {
         assert.strictEqual(flushCalls, 1)
         assert.strictEqual(clearCalls, 0, 'cache must not be cleared when the flush failed')
         assert.strictEqual(inserts, 1)
+    })
+
+    await test('R37: a duplicate insert after an interrupted flush resumes', async () => {
+        chain.addBlock = realAddBlock
+        // The block insert from the previous attempt succeeded; the bounded state
+        // flush timed out. The retry re-inserts the same height and gets E11000.
+        reset({ insertDuplicate: true, existingHash: 'h1' })
+        const r = await apply(block(1))
+        assert.ok(!r.err, 'a same-hash duplicate must resume, not spin: ' + (r.err && r.err.message))
+        assert.strictEqual(flushCalls, 1, 'the interrupted state flush is retried')
+        assert.strictEqual(chain.recentBlocks.filter(x => x._id === 1).length, 1,
+            'the head advances exactly once')
+    })
+
+    await test('R37: a duplicate insert with a different hash is still a fork', async () => {
+        chain.addBlock = realAddBlock
+        reset({ insertDuplicate: true, existingHash: 'other' })
+        const r = await apply(block(1))
+        assert.ok(r.err instanceof Error, 'a conflicting block must not be resumed')
+        assert.strictEqual(flushCalls, 0, 'a fork never reaches the flush')
     })
 
     await test('ProcessingQueue forwards task errors to its onError handler', async () => {

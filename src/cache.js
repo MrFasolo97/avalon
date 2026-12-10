@@ -1,6 +1,10 @@
 const parallel = require('run-parallel')
 const cloneDeep = require('clone-deep')
 const ProcessingQueue = require('./processingQueue')
+// R37 follow-up: a starved Mongo write must fail (and be retried) instead of
+// holding the serial apply queue forever. The flush only clears the pending
+// cache on success, so a timed-out retry re-applies the same idempotent writes.
+const persistMaxMs = parseInt(process.env.PERSIST_MAX_MS || '30000', 10)
 const txHistory = require('./txHistory')
 let cache = {
     copy: {
@@ -243,7 +247,7 @@ let cache = {
         for (let i = 0; i < insertArr.length; i++)
             executions.push(function(callback) {
                 let insert = insertArr[i]
-                db.collection(insert.collection).insertOne(insert.document, function(err) {
+                db.collection(insert.collection).insertOne(insert.document, { maxTimeMS: persistMaxMs }, function(err) {
                     if (err) {
                         // A block can legitimately be written twice (recovery racing
                         // local mining, or a re-applied block after a rollback): the
@@ -282,7 +286,7 @@ let cache = {
                     let newDoc = docsToUpdate[col][i]
                     let query = {}
                     query[key] = newDoc[key]
-                    db.collection(col).replaceOne(query, newDoc, function(err) {
+                    db.collection(col).replaceOne(query, newDoc, { maxTimeMS: persistMaxMs }, function(err) {
                         if (err) return callback(err)
                         callback()
                     })
@@ -306,7 +310,8 @@ let cache = {
         // current state at block number (H2): a failed head-pointer write used
         // to be ignored, leaving the durable head behind the persisted block.
         executions.push((callback) => db.collection('state').updateOne(
-            {_id: 0}, {$set:{headBlock:chain.getLatestBlock()._id}}, {upsert: true},
+            {_id: 0}, {$set:{headBlock:chain.getLatestBlock()._id}},
+            {upsert: true, maxTimeMS: persistMaxMs},
             (err) => {
                 if (err) return callback(err)
                 callback(null, true)

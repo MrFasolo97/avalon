@@ -51,6 +51,7 @@ const tests = [
     'recover-stale-pending.js',
     'recover-caught-up.js',
     'recover-buffer-drain.js',
+    'recover-cursor.js',
     'mine-block-cap.js',
     'rollback-checkpoint-gap.js',
     'rollback-no-double-apply.js',

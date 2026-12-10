@@ -78,7 +78,7 @@ let p2p = {
     peerFailures: {},
     blockSenders: {},
     recoveringBlocks: [],
-    recoveredBlocks: [],
+    recoveredBlocks: {},
     recovering: false,
     recoverAttempt: 0,
     // R18: send time of every QUERY_BLOCK still awaiting a reply, keyed by
@@ -87,6 +87,12 @@ let p2p = {
     // head+2/head+3 arrive, those replies cleared the slot, so the timeout never
     // fired and the blocks sat in recoveredBlocks forever.
     pendingRequests: null,
+    // R37: heights whose block has been RECEIVED and handed to addRecursive()
+    // but not applied yet, mapped to the number of queued applications and the
+    // time the first one was queued. `applyQueue` is strictly serial, so a
+    // received block can sit here behind a slow persist while the request that
+    // carried it has already been removed from pendingRequests.
+    applyingBlocks: null,
     // R17: hashes already relayed (bounded LRU-ish set), so a block received
     // from several peers is forwarded at most once.
     relayedBlocks: null,
@@ -449,6 +455,7 @@ let p2p = {
                     try {
                         block = blocks.read(blockId)
                     } catch (e) {
+                        logr.debug('QUERY_BLOCK #' + blockId + ' not readable: ' + e.message)
                         break
                     }
                     p2p.sendJSON(ws, {t:MessageType.BLOCK, d:block})
@@ -474,9 +481,16 @@ let p2p = {
                         break
                     }
                             
-                if (chain.getLatestBlock()._id+1 === message.d._id)
+                if (chain.getLatestBlock()._id+1 === message.d._id) {
+                    // R37: one copy of head+1 is already in the serial apply
+                    // queue. Queueing every duplicate reply is what produced the
+                    // burst of `invalid index` / "Ignoring duplicate" lines when a
+                    // stuck queue finally moved. The pending marker was already
+                    // cleared above, so a failed apply still triggers its own
+                    // retry.
+                    if (p2p.isApplying(message.d._id)) break
                     p2p.addRecursive(message.d)
-                else {
+                } else {
                     p2p.recoveredBlocks[message.d._id] = message.d
                     p2p.recover()
                 }
@@ -788,9 +802,39 @@ let p2p = {
         secureShuffle(peersAhead)
         let champions = peersAhead.slice(0, Math.min(3, peersAhead.length))
         let champion = champions[0]
+
+        // R37: the cursor advances when the request is SENT, so it can reach the
+        // peer's head while the local head has not moved at all. Once
+        // `recovering + 1 > peer.head_block` the guard below stops issuing
+        // requests, and only `refresh()`'s abandoned path re-arms it. That is the
+        // observed genesis stall: the node asks for #2..#65 in a burst, applies
+        // nothing, then re-asks the same range every few seconds.
+        //
+        // A cursor ahead of the applied head must be backed by real work for
+        // `head+1`: a request still awaiting its reply, a reply already handed to
+        // addRecursive(), or a held copy of that exact block. When the sweep has
+        // ended and none of those holds, the cursor is orphaned -- rewind it so
+        // the guard re-requests `head+1` instead of stopping silently.
+        if (p2p.recovering > head && p2p.recovering + 1 > champion.node_status.head_block) {
+            const nextHeight = head + 1
+            const pendingNext = !!(p2p.pendingRequests && p2p.pendingRequests.has(nextHeight))
+            const applyingNext = p2p.isApplying(nextHeight)
+            const heldNext = !!(p2p.recoveredBlocks && p2p.recoveredBlocks[nextHeight])
+            if (!pendingNext && !applyingNext && !heldNext) {
+                logr.warn('Recovery cursor #' + p2p.recovering + ' outran the applied head #'
+                    + head + ' with nothing in flight; rewinding to request #' + nextHeight)
+                p2p.recovering = head
+            }
+        }
+
         if (p2p.recovering+1 <= champion.node_status.head_block) {
-            p2p._recoverTicking = true
             const next = p2p.recovering + 1
+            // R37: this exact height is already received and queued for
+            // application. Re-requesting it would enqueue another copy behind the
+            // serial apply queue -- the duplicate flood observed at genesis. The
+            // apply callback re-enters recover() once it settles.
+            if (p2p.isApplying(next)) return
+            p2p._recoverTicking = true
             p2p.recovering = next
             // R18: track the send time PER HEIGHT, so a reply that never comes
             // for one height is not masked by replies for the next ones.
@@ -819,6 +863,38 @@ let p2p = {
     },
     clearPendingRequest: (height) => {
         if (p2p.pendingRequests) p2p.pendingRequests.delete(height)
+    },
+    // R37: a reply is not progress until the block is applied. Track the heights
+    // handed to addRecursive() so recovery can tell "waiting for a slow apply"
+    // from "nothing is in flight". Counted, because several peers can reply for
+    // the same height before the first copy has been applied.
+    markApplying: (height) => {
+        if (!Number.isInteger(height)) return
+        if (!p2p.applyingBlocks) p2p.applyingBlocks = new Map()
+        const entry = p2p.applyingBlocks.get(height)
+        if (entry) entry.count++
+        else p2p.applyingBlocks.set(height, { count: 1, since: Date.now() })
+    },
+    clearApplying: (height) => {
+        if (!p2p.applyingBlocks) return
+        const entry = p2p.applyingBlocks.get(height)
+        if (!entry) return
+        if (entry.count > 1) entry.count--
+        else p2p.applyingBlocks.delete(height)
+    },
+    isApplying: (height) => !!(p2p.applyingBlocks && p2p.applyingBlocks.get(height)),
+    hasApplyingAbove: (head) => !!p2p.oldestApplyingAbove(head),
+    // Oldest height above the head still waiting for its apply to finish, or
+    // null. Used to warn about a slow persist without re-requesting the block.
+    oldestApplyingAbove: (head) => {
+        if (!p2p.applyingBlocks || p2p.applyingBlocks.size === 0) return null
+        let oldest = null
+        for (const [height, entry] of p2p.applyingBlocks) {
+            if (height <= head) continue
+            if (!oldest || entry.since < oldest.since)
+                oldest = { height: height, since: entry.since }
+        }
+        return oldest
     },
     // R28: is there an outstanding request for a height we have NOT applied yet?
     //
@@ -882,7 +958,27 @@ let p2p = {
         // recovery alive.
         const headNow = chain.getLatestBlock()._id
         const inFlight = p2p.hasPendingAbove(headNow)
-        const abandoned = !!p2p.recovering && !inFlight && !p2p._recoverTicking
+        // R37: a block received and queued for application is work in progress,
+        // even though its request is no longer in `pendingRequests`. Counting it
+        // as "nothing in flight" made the watchdog re-arm recovery every tick
+        // while the serial apply queue was busy, re-requesting the same range and
+        // piling duplicate applications behind the one already queued.
+        const applying = p2p.hasApplyingAbove(headNow)
+        const abandoned = !!p2p.recovering && !inFlight && !applying && !p2p._recoverTicking
+        if (applying) {
+            // R37: make a stalled apply visible. This is the one state where the
+            // right action is to WAIT (the block is already queued; asking again
+            // only piles another copy behind it), so without this line the node
+            // looks identical to a healthy catch-up while the head does not move.
+            const slow = p2p.oldestApplyingAbove(headNow)
+            if (slow && Date.now() - slow.since > RECOVER_BLOCK_TIMEOUT
+                && Date.now() - (p2p._applyWarnAt || 0) > RECOVER_BLOCK_TIMEOUT) {
+                p2p._applyWarnAt = Date.now()
+                logr.warn('Recovery waiting on a slow apply of #' + slow.height
+                    + ' for ' + Math.round((Date.now() - slow.since) / 1000)
+                    + 's (head ' + headNow + ')')
+            }
+        }
         if (p2p.recovering && !force && !recoveryStalled && !abandoned) return
         const head = chain.getLatestBlock()._id
         if (p2p.lastRefreshHead !== head) {
@@ -926,7 +1022,8 @@ let p2p = {
         // Guarded on "nothing in flight" so a genuinely running recovery is never
         // cancelled from here.
         if (!catchUpStarted && p2p.recovering
-            && !p2p.hasPendingAbove(head) && !p2p._recoverTicking) {
+            && !p2p.hasPendingAbove(head) && !p2p.hasApplyingAbove(head)
+            && !p2p._recoverTicking) {
             logr.debug('Recovery finished: level with peers at #' + head
                 + ', clearing the recovering marker')
             p2p.recovering = false
@@ -1672,7 +1769,16 @@ let p2p = {
         // R31: this is the REPLAY path — the block is being applied to rebuild
         // state from a peer that is ahead, so the skip attestation cannot be
         // adjudicated against a ladder this node has not caught up to yet.
+        //
+        // R37: record that this height is now in the serial apply queue until the
+        // callback fires. A received reply is not progress: if the queue is
+        // blocked, the head does not move even though the request is gone from
+        // pendingRequests, and recovery must wait on the apply instead of
+        // re-requesting the same height every tick.
+        const applyHeight = block && block._id
+        p2p.markApplying(applyHeight)
         chain.validateAndAddBlock(block, true, function(err, newBlock) {
+            p2p.clearApplying(applyHeight)
             if (err) {
                 // Divergence detection (F8): the fetched block does not extend our
                 // chain — it is head+1 with the wrong parent hash, OR it is a block
@@ -1729,7 +1835,7 @@ let p2p = {
                 cache.rollback()
                 dao.resetID()
                 daoMaster.resetID()
-                p2p.recoveredBlocks = []
+                p2p.recoveredBlocks = {}
                 p2p.recoveringBlocks = []
                 p2p.recoverAttempt++
                 if (p2p.recoverAttempt > max_recover_attempts) {

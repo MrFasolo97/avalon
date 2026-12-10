@@ -541,6 +541,67 @@ acceptance, the pre-R35 comparison failing on the same file, and rotation
 determinism across a simulated restart. Eleven of its twelve cases fail against
 the code before this change.
 
+### R37 — a reply is not progress until the block is applied
+
+R18 made recovery retry a `QUERY_BLOCK` whose reply never arrives. R27/R28/R32
+made it resilient when the cursor stays **behind** (buffer full, stale pending,
+drain). The opposite case was not covered: the cursor stays **ahead**, and
+nothing is applied.
+
+`recover()` advances `p2p.recovering` when the request is **sent**, and the
+`BLOCK` handler clears the per-height `pendingRequests` entry when the reply
+**arrives**. If the received block then waits in the serial apply queue
+(`chain.applyQueue`, for example behind a slow `cache.writeToDisk`), the two
+signals disagree:
+
+```
+recovering = 65   head = 1   pendingRequests = {}    <- reply received, apply queued
+```
+
+`recovering + 1 <= peer.head_block` is now false, so no request is issued.
+`refresh()` sees "recovering set, nothing pending, nothing ticking" and calls the
+recovery **abandoned**: it resets the cursor to the head and re-requests #2..#65,
+while the copy of #2 is still queued. The next sweep does the same, stacking
+duplicate applications behind the queued one.
+
+Measured on `avalon-drills-miner1` (2026-12-10): `query block #2..#65 -- head
+block: 65` repeated every ~6 s for 8.5 minutes with the head frozen at #1 (mongo
+`blocks` max `_id` = 1, `/avalon/blocks/` empty). When the apply queue finally
+moved, hundreds of duplicate `#2` applications flushed at once
+(`invalid index` + `Ignoring duplicate block #2`). The `QUERY_BLOCK` handler was
+verified independently and serves old heights correctly; the reply was never the
+problem.
+
+Fix, two sides:
+
+1. a height handed to `addRecursive()` is tracked in `applyingBlocks` (counted,
+   because several peers can answer the same height) until the apply callback
+   fires. `refresh()` counts it as in-flight, so a slow apply is no longer
+   mistaken for an abandoned recovery, and `recover()` does not re-request a
+   height that is already queued. A duplicate `BLOCK` reply for `head+1` is also
+   dropped while a copy is applying, instead of queueing one more application
+   behind it (the `invalid index` burst seen when a stuck queue finally moved).
+2. when the sweep has ended and `head+1` is backed by nothing — no pending
+   request, no apply, no held copy — the cursor is orphaned. `recover()` rewinds
+   it to the applied head so the guard asks for `head+1` again instead of
+   stopping silently.
+3. while an apply is in flight, `refresh()` logs `Recovery waiting on a slow
+   apply of #N for Ns (head X)` once per timeout. This is the one state where
+   waiting (not re-requesting) is correct, so without the line the node is
+   indistinguishable from a healthy catch-up while its head does not move.
+
+The `wait_synced` gate and `/count` are correct and must not be relaxed: the gate
+correctly refused a matrix that would have measured twelve drills on nodes still
+at genesis. Its severity is why this defect surfaced at all.
+
+Regression coverage: `test/recover-cursor.js` — a slow apply is not abandoned,
+an applying height is not re-requested, an orphaned cursor rewinds and re-asks
+`head+1`, a healthy mid-sweep is untouched, duplicate replies for `head+1` are
+dropped while one copy applies (through the real `messageHandler`), the first
+reply is still queued, and the apply counter survives duplicates. The
+orphaned-cursor case fails against the pre-R37 code (`recovering` stays at the
+peer head and no request is emitted).
+
 ## Drill results (run 2026-12-04 — v2.4.0 + liveness fixes, 14/14 PASS)
 
 Run on a dedicated 12-core / 22 GB host (Docker Engine, WSL2). The previous

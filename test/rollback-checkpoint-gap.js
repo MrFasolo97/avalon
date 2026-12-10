@@ -207,13 +207,20 @@ test('the jail window is refolded separately, without executing transactions', (
     const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'p2p.js'), 'utf8')
     const at = src.indexOf('R21: fold the jail window the snapshot could NOT cover')
     assert.ok(at > 0, 'the R21 jail-refold comment must exist')
-    const window = src.slice(at, at + 2400)
+    // Bound the slice by the NEXT structural marker rather than a character count:
+    // a fixed window silently stops covering the code as soon as the explanatory
+    // comment above it grows (which is exactly what R34 did).
+    const end = src.indexOf('if (cpHeight === null || cpHeight > ancestor) return applyCheckpoint', at)
+    const window = src.slice(at, end > at ? end : src.length)
     assert.ok(/chain\.rebuildLeaderHealth\(/.test(window),
         'the missing jail window must be folded by rebuildLeaderHealth')
     assert.ok(/jailFrom/.test(window) && /jailEnd/.test(window),
         'an explicit [jailFrom, jailEnd] range must be passed')
     assert.ok(!/executeBlockTransactions/.test(window),
         'the jail refold must not execute transactions')
+    // R34: the fold must carry the checkpoint that was just restored.
+    assert.ok(/restoredFrom === null \? null : cp/.test(window),
+        'the restored checkpoint must be handed to the jail refold, not discarded')
 })
 
 test('the two folds never overlap (disjoint windows)', () => {

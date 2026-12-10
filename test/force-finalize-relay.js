@@ -173,18 +173,18 @@ test('a hub that cannot serve a fetch relays it to its other sockets', () => {
     // This node holds no candidate: findPossBlockByHash returns null.
     global.consensus.findPossBlockByHash = () => null
     global.consensus.handleForceFinalizeProposal = (m) => handled.push(m)
-    sender.deliver(fetchMsg(142, ['d035de7e']))
+    sender.deliver(fetchMsg(101, ['d035de7e']))
     const relayed = otherA.sent.concat(otherB.sent).filter(m => m.t === 8)
     assert.strictEqual(relayed.length, 2, 'both other sockets must receive the relayed fetch')
     assert.deepStrictEqual(relayed[0].d.hashes, ['d035de7e'])
-    assert.strictEqual(relayed[0].d.height, 142)
+    assert.strictEqual(relayed[0].d.height, 101)
     assert.strictEqual(sender.sent.filter(m => m.t === 8).length, 0, 'never back to the requester')
 })
 
 test('a hub that CAN serve a fetch does not relay it', () => {
     const { sender, otherA, otherB } = reset()
-    global.consensus.findPossBlockByHash = (h) => ({ block: { _id: 142, hash: h } })
-    sender.deliver(fetchMsg(142, ['d035de7e']))
+    global.consensus.findPossBlockByHash = (h) => ({ block: { _id: 101, hash: h } })
+    sender.deliver(fetchMsg(101, ['d035de7e']))
     assert.strictEqual(sender.sent.filter(m => m.t === 9).length, 1, 'the requester is served directly')
     assert.strictEqual(otherA.sent.filter(m => m.t === 8).length, 0, 'no relay when we could serve')
     assert.strictEqual(otherB.sent.filter(m => m.t === 8).length, 0, 'no relay when we could serve')
@@ -193,16 +193,23 @@ test('a hub that CAN serve a fetch does not relay it', () => {
 test('a duplicate fetch relay is not amplified', () => {
     const { sender, otherA } = reset()
     global.consensus.findPossBlockByHash = () => null
-    sender.deliver(fetchMsg(142, ['d035de7e']))
-    sender.deliver(fetchMsg(142, ['d035de7e']))
-    sender.deliver(fetchMsg(142, ['d035de7e']))
+    sender.deliver(fetchMsg(101, ['d035de7e']))
+    sender.deliver(fetchMsg(101, ['d035de7e']))
+    sender.deliver(fetchMsg(101, ['d035de7e']))
     assert.strictEqual(otherA.sent.filter(m => m.t === 8).length, 1, 'relayed once per (height, hash)')
 })
 
 test('an FF_BLOCK is forwarded to the other sockets so it reaches the requester', () => {
     const { sender, otherA, otherB } = reset()
     global.consensus.round = () => {}
-    sender.deliver({ t: 9, d: { _id: 142, hash: 'd035de7e', miner: 'miner1' } })
+    // R33: an FF_BLOCK is only forwarded after validation, so this test pins the
+    // relay mechanics with the crypto gate stubbed. The gate itself (signature,
+    // scheduled miner, body hash) is exercised with real secp256k1 signatures in
+    // test/ff-message-validation.js.
+    p2p.verifyBlockSignature = () => true
+    p2p.blockBodyMatchesHash = () => true
+    global.chain.leaderLadder = () => ['miner1']
+    sender.deliver({ t: 9, d: { _id: 101, hash: 'd035de7e', miner: 'miner1', signature: 'sig' } })
     const fwd = otherA.sent.concat(otherB.sent).filter(m => m.t === 9)
     assert.strictEqual(fwd.length, 2, 'both other sockets receive the candidate')
     assert.strictEqual(sender.sent.filter(m => m.t === 9).length, 0, 'not echoed to the source')

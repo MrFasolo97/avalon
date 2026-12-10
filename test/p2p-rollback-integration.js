@@ -52,8 +52,11 @@ global.chain = {
     // Real signature: (startHeight, inclusiveEndHeight, cb).
     rebuildState: (from, end, cb) => { calls.push('rebuild:' + from + '/' + end); cb(null, end) },
     // R21: the missing jail window is refolded separately, with no transactions.
+    // R34: the call must carry the checkpoint that was just restored, so the fold
+    // starts from it instead of erasing it. Record it when present.
     rebuildLeaderHealth: (cb, cp, startHeight, endHeight) => {
-        calls.push('rebuild-jail:' + startHeight + '/' + endHeight)
+        calls.push('rebuild-jail:' + startHeight + '/' + endHeight
+            + (cp && Number.isInteger(cp.lastProcessedHeight) ? '/cp@' + cp.lastProcessedHeight : ''))
         cb(null, 0)
     },
     // R13: checkpoint verification reads the local canonical block's hash.
@@ -308,6 +311,51 @@ async function main() {
         assert.strictEqual(global.consensus.voteLedger.singleVote, true)
         assert.strictEqual(p2p._rollbackPending, false)
         assert.strictEqual(p2p.recovering, 5)
+    })
+
+    await test('R34: the jail refold receives the checkpoint restored from the snapshot', async () => {
+        calls.length = 0
+        events.length = 0
+        global.__localProof = []
+        p2p.sockets = [{
+            node_status: {
+                origin_block: 'origin', head_block: 10, head_block_hash: 'majority-head',
+                headVoteProof: proof(10, 'majority-head', leaderNames.slice(0, 4))
+            }
+        }]
+        p2p._rollbackPending = false
+        // A jail checkpoint that the restored snapshot carries at #4. Its hash must
+        // match the local block at that height for restore() to accept it; the
+        // harness returns 'h4' from readBlockHashAt/blocks.read.
+        const savedLeaders = {
+            miner1: { produced: 7, missed: 9, streak: 6, absent: true, jailed: false },
+            miner2: { produced: 11, missed: 2, streak: 0, absent: false, jailed: false }
+        }
+        const originalLoad = leaderHealth.loadCheckpoint
+        leaderHealth.loadCheckpoint = () => Promise.resolve({
+            lastProcessedHeight: 4, lastProcessedHash: 'h4', leaders: savedLeaders
+        })
+        try {
+            p2p.maybeRollback({ height: 6, phash: 'h5', hash: 'majority-6' })
+            await wait(200)
+        } finally {
+            leaderHealth.loadCheckpoint = originalLoad
+            p2p.sockets = []
+        }
+
+        const jail = calls.find(c => c.startsWith('rebuild-jail:'))
+        assert.ok(jail, 'the jail window must be refolded')
+        // The fold must start AFTER the restored checkpoint and carry the document
+        // itself. Before R34 this call passed `null`, which made
+        // rebuildLeaderHealth() clear the restored state before folding.
+        assert.strictEqual(jail, 'rebuild-jail:5/5/cp@4',
+            'the restored checkpoint must be handed to the refold, got ' + jail)
+        // The replay above it still starts after the snapshot, not at genesis.
+        assert.ok(calls.some(c => c === 'rebuild:6/5'))
+        // restore() applied the checkpoint, so the in-memory fold starts from it
+        // rather than from an empty object.
+        assert.deepStrictEqual(leaderHealth.leaders, savedLeaders,
+            'the restored jail state must survive up to the swap')
     })
 
     await test('fail closed when the competing branch has no valid quorum proof', async () => {

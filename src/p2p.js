@@ -314,11 +314,19 @@ let p2p = {
     messageHandler: (ws) => {
         // Throttle cost-driving message types per socket. NODE_STATUS messages
         // (t 0/1) are excluded: they only carry the handshake and are cheap.
+        //
+        // R33: FF_FETCH (t:8) and FF_BLOCK (t:9) belong in this list. They were
+        // missing while the relay added by R26 forwards both of them to every
+        // other socket, so one peer could make this node amplify: each inbound
+        // fetch became N-1 outbound fetches, unbounded in rate. That is the R17
+        // shape again -- a message that costs us work and reaches our peers, with
+        // no budget attached.
         ws.msgWindow = Date.now()
         ws.msgCount = 0
         ws.isRateLimited = (t) => {
             if (t !== MessageType.QUERY_BLOCK && t !== MessageType.NEW_BLOCK
-                && t !== MessageType.BLOCK_CONF_ROUND && t !== MessageType.FORCE_FINALIZE)
+                && t !== MessageType.BLOCK_CONF_ROUND && t !== MessageType.FORCE_FINALIZE
+                && t !== MessageType.FF_FETCH && t !== MessageType.FF_BLOCK)
                 return false
             const now = Date.now()
             if (now - ws.msgWindow >= msg_rate_window) {
@@ -596,15 +604,21 @@ let p2p = {
                 })
                 break
 
-            case MessageType.FF_FETCH:
-                // A peer needs a specific candidate block during force-finalize.
-                // We only serve blocks we have locally; no signature required
-                // (the block itself is signed and will be validated on arrival).
-                if (typeof message.d !== 'object' || !Number.isInteger(message.d.height)) break
-                const ffHashes = Array.isArray(message.d.hashes) ? message.d.hashes : [message.d.hash]
+            case MessageType.FF_FETCH: {
+                // R33: validate before doing anything with the request.
+                //
+                // The handler used to check only `Number.isInteger(height)`, then
+                // serve from `possBlocks`/disk and, on a miss, relay to every
+                // other socket. With no shape check and no rate limit
+                // (isRateLimited did not include t:8) one peer could drive the
+                // node: each inbound frame became up to N-1 outbound frames.
+                const req = p2p.validateForceFinalizeFetch(message.d)
+                if (!req) {
+                    logr.cons('FF_FETCH drop: malformed or irrelevant request')
+                    break
+                }
                 let ffServed = false
-                for (const ffHash of ffHashes) {
-                    if (typeof ffHash !== 'string') continue
+                for (const ffHash of req.hashes) {
                     const found = consensus.findPossBlockByHash && consensus.findPossBlockByHash(ffHash)
                     if (found) {
                         p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: found.block })
@@ -614,50 +628,43 @@ let p2p = {
                     // Fall back to disk if we have it and it matches the height
                     if (!blocks.isOpen) continue
                     try {
-                        const fromDisk = blocks.read(message.d.height)
+                        const fromDisk = blocks.read(req.height)
                         if (fromDisk && fromDisk.hash === ffHash) {
                             p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: fromDisk })
                             ffServed = true
-                            continue
                         }
                     } catch (e) {
                         // block not stored locally
                     }
                 }
-                // R26: relay the request when we cannot serve it ourselves.
-                //
-                // FF_FETCH is BROADCAST by the requester, but a broadcast only
-                // reaches the requester's own sockets. In a star topology that
-                // is the hub alone: miner2's request reaches the hub, the hub
-                // does not hold the block, and the one peer that does
-                // (miner1) never sees the request because it is not connected
-                // to miner2. The request dies at the hub.
-                //
-                // This is the same delivery gap NEW_BLOCK had (R17 relay), and it
-                // is why the FF quorum could not converge: measured on the
-                // 2026-12-08 drill run, the hub logged 1136 `FF_FETCH_SERVE miss`
-                // for height 142 while `FF_BLOCK recv` stayed at 0 on every node,
-                // and the chain froze with each node holding a different
-                // candidate.
-                //
-                // Relaying to our OTHER sockets lets the holder answer. The
-                // dedupe is per (height, hash) and bounded, so a request cannot
-                // ping-pong: a node that has already relayed this hash drops it.
+                // R26: relay the request when we cannot serve it ourselves, so a
+                // candidate held by a sibling across the hub is still reachable.
+                // R33: only a request that passed validation is relayed, and the
+                // per-socket rate limit above bounds how often that can happen.
                 if (!ffServed && p2p.relayForceFinalizeFetch) {
-                    logr.cons('FF_FETCH relay ' + message.d.height
-                        + ' [' + ffHashes.map(h => String(h).substr(0, 8)).join(',') + ']: not held locally')
-                    p2p.relayForceFinalizeFetch(ws, message)
+                    logr.cons('FF_FETCH relay ' + req.height
+                        + ' [' + req.hashes.map(h => String(h).substr(0, 8)).join(',') + ']: not held locally')
+                    p2p.relayForceFinalizeFetch(ws, { t: MessageType.FF_FETCH, d: req })
                 }
                 break
+            }
 
-            case MessageType.FF_BLOCK:
-                // Received a candidate block requested via FF_FETCH. Treat it like
-                // a NEW_BLOCK for the purpose of precommit / validation.
-                if (!message.d || !message.d.hash) break
-                // R26: forward the answer to the peer that needs it. The reply
-                // arrives on the socket that served it (often the hub), but the
-                // requester may be one of OUR other sockets — exactly the mirror
-                // image of the request-side gap above.
+            case MessageType.FF_BLOCK: {
+                // R33: validate BEFORE forwarding, exactly as R17 now does for
+                // NEW_BLOCK.
+                //
+                // This branch forwarded the answer to every other socket first
+                // and only then tried `consensus.round()`, so any peer could hand
+                // us an arbitrary block and have it re-broadcast to the whole
+                // fleet. The block itself was never checked on the way out, and
+                // t:9 was not rate limited either: a single peer could amplify
+                // unboundedly, repeating the R17 failure on a different type.
+                const verdict = p2p.validateForceFinalizeBlock(message.d)
+                if (!verdict.ok) {
+                    logr.cons('FF_BLOCK drop ' + String(message.d && message.d.hash).substr(0, 8)
+                        + ': ' + verdict.reason)
+                    break
+                }
                 if (p2p.relayForceFinalizeBlock) p2p.relayForceFinalizeBlock(ws, message)
                 if (p2p.recovering) {
                     // If we are recovering, queue it as a recovered block if the
@@ -666,14 +673,11 @@ let p2p = {
                         p2p.recoveredBlocks[message.d._id] = message.d
                     break
                 }
-                if (message.d._id === chain.getLatestBlock()._id + 1) {
-                    logr.cons('FF_BLOCK recv ' + String(message.d.hash).substr(0, 8)
-                        + ' at height ' + message.d._id)
-                    consensus.round(0, message.d)
-                } else
-                    logr.cons('FF_BLOCK drop ' + String(message.d.hash).substr(0, 8)
-                        + ': height ' + message.d._id + ' != ' + (chain.getLatestBlock()._id + 1))
+                logr.cons('FF_BLOCK recv ' + String(message.d.hash).substr(0, 8)
+                    + ' at height ' + message.d._id)
+                consensus.round(0, message.d)
                 break
+            }
             }
         })
     },
@@ -1048,6 +1052,73 @@ let p2p = {
             p2p.sendJSON(p2p.sockets[s], message)
         }
     },
+    // R33: shape and relevance gate for a force-finalize fetch request.
+    //
+    // Returns `{ height, hashes }` with a deduped, capped hash list, or null when
+    // the request must not be served or relayed. There is no signature to verify
+    // for t:8 (the protocol has none), so the defences are relevance, shape, the
+    // cap, the per-socket rate limit and the relay dedupe.
+    //
+    // Relevance is what an attacker cannot fake cheaply: a force-finalize round
+    // only ever concerns the next height, and a request for a height we have
+    // already applied is dead weight (R26 measured exactly that: miner4 relayed
+    // `559e66aa@140` 137 times per node after it had moved past it). Anything far
+    // ahead is refused too, because `leaderLadder()` only knows the current
+    // epoch's schedule and a candidate for head+N cannot be validated or applied.
+    validateForceFinalizeFetch: (d) => {
+        if (!d || typeof d !== 'object') return null
+        if (!Number.isInteger(d.height)) return null
+        const head = chain.getLatestBlock()
+        if (!head || !Number.isInteger(head._id)) return null
+        if (d.height <= head._id) return null
+        // One block of slack: a peer that is a block ahead still has a meaningful
+        // request for us to relay. Beyond that we could not apply the answer.
+        if (d.height > head._id + 2) return null
+        const raw = Array.isArray(d.hashes) ? d.hashes : [d.hash]
+        if (!Array.isArray(raw) || raw.length === 0) return null
+        const max = Math.max((config.leaders || 5) * 2, 1)
+        const seen = {}
+        const hashes = []
+        for (const h of raw) {
+            if (typeof h !== 'string' || h.length === 0 || h.length > 128) continue
+            if (seen[h]) continue
+            seen[h] = true
+            hashes.push(h)
+            if (hashes.length >= max) break
+        }
+        if (hashes.length === 0) return null
+        return { height: d.height, hashes: hashes }
+    },
+    // R33: gate for an FF_BLOCK, mirroring the R17 checks on NEW_BLOCK.
+    //
+    // A block may only leave this node (and only reach `consensus.round()`) when
+    // it is structurally complete, signed by the miner scheduled for that exact
+    // height, and its header hash really is the hash of the body we were handed.
+    // The body check is the R19 lesson: a peer could keep a valid hash/signature
+    // pair (they cover the header) while corrupting the transactions, and
+    // forwarding that poisons the relay dedupe of every downstream node.
+    validateForceFinalizeBlock: (block) => {
+        if (!block || typeof block !== 'object') return { ok: false, reason: 'not an object' }
+        if (typeof block.hash !== 'string' || !block.hash) return { ok: false, reason: 'no hash' }
+        if (!Number.isInteger(block._id)) return { ok: false, reason: 'no height' }
+        const head = chain.getLatestBlock()
+        if (!head || !Number.isInteger(head._id)) return { ok: false, reason: 'no head' }
+        // Only head+1 is meaningful: it is the only height that can be validated
+        // against our chain, and a block "accepted ahead" would sit unapplied
+        // while occupying the relay dedupe (R19).
+        if (block._id !== head._id + 1)
+            return { ok: false, reason: 'height ' + block._id + ' != ' + (head._id + 1) }
+        if (typeof block.signature !== 'string' || !block.signature)
+            return { ok: false, reason: 'no signature' }
+        if (!p2p.verifyBlockSignature(block))
+            return { ok: false, reason: 'bad signature' }
+        const ladder = chain.leaderLadder(block._id)
+        if (!Array.isArray(ladder) || ladder.indexOf(block.miner) === -1)
+            return { ok: false, reason: 'miner not scheduled' }
+        if (!p2p.blockBodyMatchesHash(block))
+            return { ok: false, reason: 'body does not match hash' }
+        return { ok: true }
+    },
     // R26: relay an FF_FETCH to our other sockets when we cannot serve it.
     //
     // In a star topology the requester reaches only the hub, so a request for a
@@ -1066,6 +1137,10 @@ let p2p = {
         // and every receiver dropped the answer with "height 140 != 141". The
         // request had become pure noise that re-armed the round each time.
         if (message.d.height <= chain.getLatestBlock()._id) return
+        // R33: and never relay a far-future height either. This is the bound that
+        // keeps the amplification finite even if a caller ever skips the shape
+        // gate: without it a peer could name any height and have us forward it.
+        if (message.d.height > chain.getLatestBlock()._id + 2) return
         const hashes = Array.isArray(message.d.hashes) ? message.d.hashes : [message.d.hash]
         const fresh = []
         const now = Date.now()
@@ -1099,6 +1174,9 @@ let p2p = {
         // weight. Forwarding it woke receivers that had already moved on.
         if (!Number.isInteger(message.d._id)) return
         if (message.d._id <= chain.getLatestBlock()._id) return
+        // R33: same far-future bound as the request side. Only head+1 can ever be
+        // applied, so forwarding anything beyond head+2 is pure amplification.
+        if (message.d._id > chain.getLatestBlock()._id + 2) return
         const now = Date.now()
         if (!p2p.ffBlockRelayed) p2p.ffBlockRelayed = new Map()
         const last = p2p.ffBlockRelayed.get(message.d.hash)
@@ -1509,10 +1587,29 @@ let p2p = {
                         if (jailEnd < jailFrom) return continueReplay()
                         logr.debug('rollback: refolding jail state #' + jailFrom
                             + '..' + jailEnd + ' separately from the full replay')
+                        // R34: hand the fold the checkpoint that was just restored
+                        // from the snapshot.
+                        //
+                        // This used to pass `null`. `rebuildLeaderHealth()` treats a
+                        // null checkpoint by CLEARING `leaderHealth.leaders` ("jail
+                        // checkpoint discarded") and folding from the activation
+                        // height -- but `jailFrom` is `restoredFrom + 1`, i.e. the
+                        // caller had ALREADY restored that checkpoint and only wants
+                        // the missing window folded on top of it. The fold therefore
+                        // ran on an empty base, lost every jail streak, backoff level
+                        // and absence flag the checkpoint carried, and then persisted
+                        // that truncated state for `jailEnd`. A node that rolled back
+                        // came up with the wrong jail state, which changes the active
+                        // set and the schedule: a consensus fork.
+                        //
+                        // Only pass the document when `restore()` actually accepted
+                        // it (`restoredFrom` non-null). When it was discarded there is
+                        // nothing to restore, and the full fold from activation is the
+                        // intended behaviour.
                         chain.rebuildLeaderHealth((err) => {
                             if (err) return rj(err)
                             continueReplay()
-                        }, null, jailFrom, jailEnd)
+                        }, restoredFrom === null ? null : cp, jailFrom, jailEnd)
                     }
                     if (cpHeight === null || cpHeight > ancestor) return applyCheckpoint(null, null)
                     chain.readBlockHashAt(cpHeight, (e, localHash) => {

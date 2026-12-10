@@ -224,6 +224,41 @@ test('checkpoint collection is part of derived state snapshots', () => {
         delete process.env.AUTO_ROLLBACK
     })
 
+    // R34: during an auto-rollback the jail window the snapshot could not cover is
+    // refolded with an EXPLICIT start/end. This pins the contract that call
+    // depends on: a supplied checkpoint is the fold base, and `null` clears it.
+    // p2p.js used to pass `null` there after having already restored the
+    // checkpoint, so the fold ran on an empty base and lost every streak, backoff
+    // level and absence flag the checkpoint carried -- a consensus fork, because
+    // jail state drives the active set and the schedule.
+    await test('R34: a supplied checkpoint is the fold base; null clears it', async () => {
+        setHead(HEAD)
+        const fullState = fold(H_JAIL - 5, HEAD)
+        const atCp = fold(H_JAIL - 5, CP)
+        const cpDoc = { lastProcessedHeight: CP, lastProcessedHash: 'h' + CP, leaders: atCp }
+
+        // Explicit window, checkpoint supplied: must equal a full fold.
+        leaderHealth.leaders = JSON.parse(JSON.stringify(atCp))
+        await new Promise((rs, rj) => chain.rebuildLeaderHealth(
+            (e) => e ? rj(e) : rs(), cpDoc, CP + 1, HEAD))
+        assert.deepStrictEqual(JSON.parse(JSON.stringify(leaderHealth.leaders)), fullState,
+            'folding the missing window on top of the checkpoint must equal a full fold')
+
+        // Same call with `null`: the restored state is cleared and only the
+        // explicit window is folded, which is the truncated state R34 produced.
+        leaderHealth.leaders = JSON.parse(JSON.stringify(atCp))
+        await new Promise((rs, rj) => chain.rebuildLeaderHealth(
+            (e) => e ? rj(e) : rs(), null, CP + 1, HEAD))
+        const wiped = JSON.parse(JSON.stringify(leaderHealth.leaders))
+        assert.notDeepStrictEqual(wiped, fullState,
+            'a null checkpoint must NOT reproduce the full state — that is the hazard')
+        // The concrete loss: the miss/produce counters that the checkpoint carried
+        // are gone, so streak and jail-backoff levels restart from the window alone.
+        assert.ok((wiped.b.missed || 0) < (fullState.b.missed || 0),
+            'the pre-checkpoint miss history must be lost when the base is cleared '
+            + '(wiped ' + (wiped.b.missed || 0) + ' vs full ' + (fullState.b.missed || 0) + ')')
+    })
+
     console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED')
         + ' (' + passed + ' passed, ' + failed + ' failed)')
     process.exit(failed === 0 ? 0 : 1)

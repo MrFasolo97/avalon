@@ -52,6 +52,35 @@ LONG_DRILLS=(
 PASSED=()
 FAILED=()
 
+# Drills that stop a leader long enough for it to be jailed. `jailBlocks` is 200,
+# so a node jailed in G1 is STILL jailed when G6 runs: the eligible set shrinks
+# monotonically across the matrix and later drills fail on state left by earlier
+# ones. Measured on a clean stack: after G1+G5 `eligible` was 3, and G6 then
+# stalled because the halt breaker needs unanimity of all 3 eligible leaders and
+# one of them was still absent. The three FAILs that produced (G6, G7, G8) were a
+# single cascade, with no statehash divergence anywhere.
+#
+# Rebuilding the stack after each of these costs a few minutes and is the only
+# way to keep the drills independent.
+JAILING_DRILLS=" G1-one-leader-down-60-blocks.sh G2-one-leader-jailed.sh G3-two-leaders-jailed.sh G4-standby-promotion.sh G5-network-partition.sh G9-old-node.sh G10-all-leaders-down.sh G13-stale-leader-restart.sh "
+
+rebuild_between() {
+    local script="$1"
+    case "$JAILING_DRILLS" in
+        *" $script "*) ;;
+        *) return 0 ;;
+    esac
+    echo "[SUITE] $script leaves jail state behind; rebuilding the stack (down -v + up)"
+    # SKIP_RESET=1 means "reuse the running stack for the FIRST drill", not "never
+    # rebuild between drills": it is inherited by this child and used to make the
+    # whole option-1 rebuild a no-op. RESET_ONLY=1 always intends a real reset.
+    if ! SKIP_RESET=0 RESET_ONLY=1 bash "$SCRIPT_DIR/reset-and-run.sh"; then
+        echo "[SUITE] FATAL: the stack could not be rebuilt after $script." >&2
+        echo "[SUITE] Every later drill would measure a broken stack, not the code." >&2
+        exit 2
+    fi
+}
+
 run_one() {
     local script="$1"
     echo ""
@@ -67,6 +96,7 @@ run_one() {
         FAILED+=("$script")
         echo "[SUITE] $script FAILED"
     fi
+    rebuild_between "$script"
 }
 
 for script in "${FAST_DRILLS[@]}"; do

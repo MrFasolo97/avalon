@@ -115,6 +115,19 @@ where a node was off-network (`dns lookup failed for bootstrap`) or where
 `leaderHealth` carried streaks from hours of earlier drills, and the resulting
 failures said nothing about the code.
 
+**The stack is also rebuilt *between* drills.** A clean start is not enough:
+`jailBlocks` is 200, so a node jailed in G1 is still jailed when G6 runs, and the
+eligible set shrinks monotonically across the matrix. Measured on a stack that
+started clean: after G1 (69 blocks with `miner5` down) and G5 (network partition)
+`eligible` was **3**, and G6 then stalled because the halt breaker requires
+unanimity of all eligible leaders and one of them was still absent. That single
+cascade produced three FAILs — G6 "Chain stalled after the clock skew", G7 "chain
+did not advance under delays", G8 "testnet was not healthy before G8" — with **no
+statehash divergence anywhere**. `run-all-drills.sh` therefore runs
+`RESET_ONLY=1 reset-and-run.sh` after every drill that stops a leader (G1, G2, G3,
+G4, G5, G9, G10, G13): `down -v`, `up`, then the full set of gates. If the rebuild
+fails the suite aborts with `FATAL` instead of measuring the broken stack.
+
 ## Stop everything
 
 ```bash

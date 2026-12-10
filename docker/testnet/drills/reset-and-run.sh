@@ -21,6 +21,8 @@
 #   bash reset-and-run.sh              # reset, verify, run G1-G14 (-long)
 #   SKIP_RESET=1 bash reset-and-run.sh # reuse the running stack, just verify+run
 #   MATRIX_ARGS="" bash reset-and-run.sh  # fast drills only (no G2/G3/G4)
+#   RESET_ONLY=1 bash reset-and-run.sh # reset + verify only; the matrix runner
+#                                      # uses this to rebuild between drills
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,10 +43,14 @@ READY_LAG="${READY_LAG:-3}"
 # 1. Reset to an empty project
 # ---------------------------------------------------------------------------
 reset_project() {
-    log "reset: stopping the drill suite if running"
-    pkill -f 'run-all-drills' 2>/dev/null || true
-    pkill -f 'G[0-9].*\.sh' 2>/dev/null || true
-    sleep 2
+    # RESET_ONLY=1 means "rebuild the stack for the NEXT drill", so the caller is
+    # run-all-drills.sh itself: killing it here would abort the matrix.
+    if [ "${RESET_ONLY:-0}" != "1" ]; then
+        log "reset: stopping the drill suite if running"
+        pkill -f 'run-all-drills' 2>/dev/null || true
+        pkill -f 'G[0-9].*\.sh' 2>/dev/null || true
+        sleep 2
+    fi
 
     log "reset: compose down (volumes + orphans)"
     docker compose "${COMPOSE_ARGS[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
@@ -214,7 +220,11 @@ run_matrix() {
 
 main() {
     log "=== reset-and-run: commit $(git -C "$COMPOSE_DIR/../.." rev-parse --short HEAD 2>/dev/null || echo unknown) ==="
-    if [ "${SKIP_RESET:-0}" != "1" ]; then
+    # RESET_ONLY=1 is the matrix's "rebuild for the next drill" mode: it always
+    # resets, even when the outer invocation set SKIP_RESET=1 just to reuse the
+    # stack for the first drill. Otherwise the inherited SKIP_RESET silently
+    # turns every option-1 rebuild into a no-op.
+    if [ "${SKIP_RESET:-0}" != "1" ] || [ "${RESET_ONLY:-0}" = "1" ]; then
         reset_project
         start_project
         wait_setup
@@ -224,6 +234,10 @@ main() {
     verify_topology
     wait_synced
     verify_leader_health
+    if [ "${RESET_ONLY:-0}" = "1" ]; then
+        log "reset-only: stack is clean and healthy, not running the matrix"
+        return 0
+    fi
     run_matrix
 }
 

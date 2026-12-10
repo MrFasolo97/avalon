@@ -211,11 +211,21 @@ function startDaemonAfterLeaderHealth() {
     // matches the persisted height.
     const persisted = chain.loadSchedule && chain.loadSchedule()
     const head = chain.getLatestBlock()
-    if (persisted && persisted.height === head._id && persisted.schedule) {
+    // R35: the persisted schedule describes the rotation generated from the epoch
+    // anchor block, i.e. `head - head % leaders`. Matching on `persisted.height`
+    // never worked for a running node: saveSchedule() runs before the head
+    // advances, so it always recorded the PREVIOUS height while describing the
+    // next rotation, and every restart recomputed. chain.persistedScheduleMatches
+    // accepts the file when its anchor is the epoch start, which is exactly the
+    // block minerSchedule() would be recomputed from below.
+    const epochStart = head._id - (head._id % config.leaders)
+    const persistedUsable = chain.persistedScheduleMatches(head._id, persisted)
+    if (persistedUsable) {
         chain.schedule = persisted.schedule
-        logr.info('Restored persisted miner schedule for height ' + head._id)
+        logr.info('Restored persisted miner schedule for height ' + head._id
+            + ' (anchor #' + epochStart + ')')
     } else {
-        let blkScheduleStart = head._id - (head._id % config.leaders)
+        let blkScheduleStart = epochStart
         if (blocks.isOpen)
             chain.schedule = chain.minerSchedule(blocks.read(blkScheduleStart))
         else

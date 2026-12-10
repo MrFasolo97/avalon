@@ -909,15 +909,28 @@ let chain = {
         // of COMMITs and its hash/signature/state execution are still verified
         // here. Skip enforcement stays strict for live blocks, where the ladder
         // IS the authoritative local view.
+        //
+        // R35: but "replaying" alone is not a reason to stop checking. The ladder
+        // is provably the producer's whenever (a) our in-memory tip is exactly
+        // this block's parent -- same height AND same hash -- and (b) the epoch
+        // schedule is anchored where it should be. In that case
+        // `leaderLadder(height)` reads [parent, grandparent, ...] from the same
+        // blocks the producer used, so `expectedSkips` is authoritative and a
+        // mismatch is a real fault, not an artifact of catching up. That is the
+        // normal sequential catch-up, and it now enforces instead of skipping.
+        // The escape hatch is kept only when the ladder demonstrably is not ours.
         const replaying = !!(opts && opts.replay)
-        if (!skipsCheck.ok && replaying)
+        const ladderTrustworthy = chain.ladderTrustworthyFor(newBlock)
+        const lenient = replaying && !ladderTrustworthy
+        if (!skipsCheck.ok && lenient)
             logr.warn('skip attestation not verifiable while replaying #' + newBlock._id
-                + ' (' + skipsCheck.reason + '): proceeding, the block is already finalised')
+                + ' (' + skipsCheck.reason + '): local ladder is not the producer\'s, proceeding')
         else if (!skipsCheck.ok) {
             const fatal = config.skipStrict && skipsCheck.reason !== 'absent'
             const missingBackupAttestation = config.skipStrict && myPos > 0 && skipsCheck.reason === 'absent'
             if (fatal || missingBackupAttestation) {
-                logr.error('invalid block skips at '+newBlock._id+' ('+skipsCheck.reason+')')
+                logr.error('invalid block skips at '+newBlock._id+' ('+skipsCheck.reason+')'
+                    + (replaying ? ' [replay, ladder verified]' : ''))
                 cb(false)
                 return
             }
@@ -1119,6 +1132,27 @@ let chain = {
         return { ok: true }
     },
 
+    // R35: is `leaderLadder(block._id)` provably the ladder the producer used?
+    //
+    // `leaderLadder()` = [scheduled leader for the epoch, then the last `leaders`
+    // block miners]. It is our own view, and during catch-up it can differ from
+    // the producer's. It is provably identical when both hold:
+    //   * the epoch schedule is anchored at this height's epoch start, and
+    //   * our in-memory tip is exactly this block's parent (same height AND hash).
+    // Then the "recent blocks" part of the ladder is literally the parent chain
+    // the producer saw, so a skip mismatch is a real fault and may be enforced
+    // even while replaying.
+    ladderTrustworthyFor: (block) => {
+        if (!block || !Number.isInteger(block._id)) return false
+        const schedAnchor = chain.schedule && chain.schedule.block
+            && Number.isInteger(chain.schedule.block._id) ? chain.schedule.block._id : null
+        const epochStart = block._id - (block._id % config.leaders)
+        if (schedAnchor !== epochStart) return false
+        const tip = chain.recentBlocks && chain.recentBlocks[chain.recentBlocks.length - 1]
+        if (!tip || tip._id !== block._id - 1) return false
+        if (typeof tip.hash !== 'string' || !tip.hash) return false
+        return tip.hash === block.phash
+    },
     // F5: the "block too early" bypass list is chain data (config), identical on
     // every node. It is deliberately NOT an env var: a per-node value lets two
     // nodes disagree on block validity at that height (plan §2.2, F5).
@@ -1169,6 +1203,14 @@ let chain = {
             if (!fs.existsSync(dir))
                 fs.mkdirSync(dir, { recursive: true })
             const data = JSON.stringify({
+                // R35: the ANCHOR is the block the shuffle was generated from, and
+                // it is what makes the file reusable. `height` is written BEFORE
+                // the head advances (saveSchedule() runs before recentBlocks.push),
+                // so it always names the previous block while describing the next
+                // schedule's rotation: a loader matching on it never accepts the
+                // file and every restart recomputes instead.
+                anchor: chain.schedule.block && Number.isInteger(chain.schedule.block._id)
+                    ? chain.schedule.block._id : null,
                 height: chain.getLatestBlock()._id,
                 schedule: chain.schedule,
                 // H1: fork-activation fingerprint. A schedule generated under
@@ -1184,6 +1226,21 @@ let chain = {
         } catch (e) {
             logr.error('Failed to persist schedule', e)
         }
+    },
+    // R35: decide whether a persisted schedule can be restored for `headId`.
+    //
+    // A schedule describes the rotation generated from the epoch anchor block,
+    // `headId - headId % leaders`. Files written from R35 on carry that anchor
+    // explicitly. Older files carry only `height`, which was written before the
+    // head advanced (saveSchedule() runs ahead of recentBlocks.push), so it names
+    // the previous block: such a file is only usable when the head has not moved
+    // since, which is the stalled-node case it was originally written for.
+    persistedScheduleMatches: (headId, persisted) => {
+        if (!persisted || !persisted.schedule || !persisted.schedule.shuffle) return false
+        if (!Number.isInteger(headId)) return false
+        const epochStart = headId - (headId % config.leaders)
+        if (Number.isInteger(persisted.anchor)) return persisted.anchor === epochStart
+        return persisted.height === headId
     },
     loadSchedule: () => {
         const file = chain.schedulePersistPath

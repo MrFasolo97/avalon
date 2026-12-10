@@ -97,6 +97,9 @@ entries (values already in the tree — do **not** edit without re-review):
     haltBreaker: true, haltBreakerMs: 21000,
     leaderStandbys: 5
 },
+13377670: {                       // Q1 — restore the tx limits 241600 dropped
+    txLimits: { 14: 2, 15: 2, 19: 0, 23: 1, 24: 1, 28: 0 }
+},
 13400000: {                       // Layer H — the real flag day
     skipStrict: true, standbyEnabled: true, canonicalLeaderOrder: true
 },
@@ -104,6 +107,22 @@ entries (values already in the tree — do **not** edit without re-review):
     singleVote: true
 }
 ```
+
+**`txLimits` and 13,377,670.** `read()` merges history with a **shallow** `Object.assign`, so
+an entry whose value is a plain object **replaces** it rather than merging key by key. The
+`241600` entry named only type `28`, so from that height the whole table collapsed to
+`{28: 0}` — and in `transaction.js` a missing type is **allowed**. That entry is finalised, so
+it cannot be corrected in place (a node revalidating those blocks would reject transactions
+it already accepted); the fix is the new fork above, **2 days after the halt head
+13,320,067** at 3 s/block, rounded up to an epoch boundary (`13,320,067 + 57,600 = 13,377,667
+→ 13,377,670`). From it `TRANSFER_VT` (14) and `TRANSFER_BW` (15) are master-only again and
+`UNSET_SIG_THRESHOLD` (23) / `NEW_ACCOUNT_WITH_BW` (24) are disabled again;
+`COMMENT_EDIT` (28) stays enabled, which was the intended part of the `241600` change.
+`test/tx-limits.js` pins both the effective tables and the enforcement guards.
+
+Every operator must run this build **before 13,377,670**. A node on the old config accepts a
+non-master `TRANSFER_VT` where the updated one rejects it: the fork happens at the height, not
+before.
 
 `singleVote` stays **`false`** (the `config.history[0]` default) until `14,000,000`, then is
 **`true`** from that height. It is chain config, so every node switches at the same height

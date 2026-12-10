@@ -399,6 +399,135 @@ converged at 1299.
 Regression coverage: `test/recover-buffer-drain.js` (3 of 4 cases fail against
 the old code).
 
+### R33 — FF_FETCH and FF_BLOCK were relayed unvalidated and unthrottled
+
+The relay added in R26 forwards `FF_FETCH` (t:8) and `FF_BLOCK` (t:9) to every
+other socket, but neither type was checked before forwarding and neither was in
+`isRateLimited()`. That is the R17 failure on two new message types:
+
+- `FF_FETCH` validated only `Number.isInteger(height)`. The hash list went
+  straight into the relay with no shape check and no cap, so a peer could name
+  any height and any number of hashes and be multiplied by every socket we hold.
+- `FF_BLOCK` was forwarded **before** anything about it was read. A peer could
+  hand the node an arbitrary block — no signature, wrong height, corrupted body
+  — and have it re-broadcast to the whole fleet.
+- neither type counted against the per-socket budget, so the amplification had
+  no rate bound at all.
+
+Fix, mirroring R17 for `NEW_BLOCK`:
+
+1. `validateForceFinalizeFetch(d)` — height must be an integer, strictly above
+   our head and at most head+2 (a force-finalize round only concerns the next
+   height; a past height is dead weight, as R26 measured, and a far-future one
+   cannot be validated because `leaderLadder()` only knows the current epoch).
+   Hashes must be non-empty strings, deduped and capped at `2 * leaders`.
+2. `validateForceFinalizeBlock(block)` — hash and height present, height exactly
+   head+1, signature verifies against the scheduled miner's key, the miner has a
+   turn at that height, and the header hash really is the hash of the body
+   (the R19 poison: a valid hash/signature pair over a corrupted body).
+   `consensus.round()` is only reached for a block that passes all of it.
+3. `FF_FETCH` and `FF_BLOCK` are added to the per-socket rate limiter, and both
+   relay helpers refuse a height beyond head+2 as defence in depth.
+
+Regression coverage: `test/ff-message-validation.js`, seventeen cases with real
+secp256k1 signatures for the block gate. Eleven of them fail against the code
+before this change, including the corrupted-body forward and both flood cases.
+
+### R34 — an auto-rollback wiped the jail checkpoint it had just restored
+
+Order in the rollback path (`p2p.js`, the rollback `deps`):
+
+1. `resetState()` restores the derived-state snapshot **including the
+   `jailCheckpoint` collection**, then `resetRuntime()` clears the RAM fold.
+2. The jail step calls `leaderHealth.loadCheckpoint()`, then
+   `leaderHealth.restore(cp, localHash)` — which validates the hash against the
+   local block and repopulates `leaderHealth.leaders` from the document.
+3. It then refolds the window the snapshot could not cover:
+
+   ```js
+   chain.rebuildLeaderHealth(cb, null, jailFrom, jailEnd)
+   ```
+
+That third argument pair was the bug. `rebuildLeaderHealth()` treats a **null**
+checkpoint as "nothing to restore": it clears `leaderHealth.leaders` and folds
+from the activation height. But `jailFrom` is `restoredFrom + 1`, i.e. the caller
+had *already* restored that checkpoint and only wanted the missing window folded
+**on top of it**. The fold therefore ran on an empty base, lost every streak,
+jail-backoff level and absence flag the checkpoint carried, and then persisted
+that truncated state at `jailEnd`.
+
+Jail state drives the active set and the schedule, so a node that rolled back
+came up with a different leader rotation from its peers: a consensus fork.
+
+Fix: pass the document when `restore()` accepted it, and `null` only when it was
+discarded (where the full fold from activation is the intended behaviour):
+
+```js
+chain.rebuildLeaderHealth(cb, restoredFrom === null ? null : cp, jailFrom, jailEnd)
+```
+
+Regression coverage, both halves of the contract:
+
+- `test/p2p-rollback-integration.js` — drives the real `p2p.maybeRollback()` with
+  `AUTO_ROLLBACK=1` and a snapshot checkpoint at #4, and asserts the jail refold
+  receives it (`rebuild-jail:5/5/cp@4`) and that the restored leaders survive up
+  to the swap. Before the fix the recorded call is `rebuild-jail:5/5`, no
+  checkpoint.
+- `test/jail-checkpoint.js` — runs the REAL `chain.rebuildLeaderHealth()` and
+  asserts that folding an explicit window on top of a supplied checkpoint equals
+  a full fold, while the same call with `null` loses the pre-checkpoint miss
+  history. This pins the semantics the rollback depends on, so a future
+  "optimisation" that stops honouring the checkpoint fails loudly.
+- `test/rollback-checkpoint-gap.js` — now also asserts the call carries
+  `restoredFrom === null ? null : cp`, and its source-slice bound is anchored to
+  the next structural marker instead of a fixed character count (the old window
+  silently stopped covering the code once the comment above it grew).
+
+### R35 — skip verification during replay, and the schedule that was never restored
+
+Two separate problems, found while investigating why a restarted node can end up
+with a different leader rotation.
+
+**1. Skip attestations were skipped for every replayed block.** R31 made a
+mismatch a warning whenever `{ replay: true }` was set, which is *every*
+catch-up. That was too broad: the ladder is provably the producer's whenever
+
+- the epoch schedule is anchored at this height's epoch start, and
+- our in-memory tip is exactly this block's parent (same height **and** hash),
+
+because then `leaderLadder(height)` reads `[parent, grandparent, …]` from the
+same blocks the producer used. `chain.ladderTrustworthyFor(block)` encodes that
+condition, and the lenient path now applies only when it returns false — i.e.
+when the ladder demonstrably is not ours (a jump, a short window, or a schedule
+anchored elsewhere). Normal sequential catch-up enforces again.
+
+**2. The persisted schedule was never usable.** `saveSchedule()` runs at
+`block._id % leaders === 0` and writes `height: chain.getLatestBlock()._id`, but
+the head has not advanced yet at that point (`recentBlocks.push(block)` happens
+after the state flush). So the file always recorded the **previous** height while
+describing the **next** rotation, and `main.js` matched on
+`persisted.height === head._id`. For a running node those never agree, so the
+persisted path was dead and every restart recomputed the schedule instead of
+restoring it.
+
+Fix: the file now carries the rotation's `anchor` — the block `minerSchedule()`
+was generated from — and `chain.persistedScheduleMatches(headId, persisted)`
+accepts it when `anchor === headId - headId % leaders`. Legacy files (height
+only) are still accepted, but only when the head has not moved, which is the
+stalled-node case they were written for.
+
+`leaderLadder()`, `consensus.activeLeaders()` and `chain.roundFor()` all index
+the shuffle with `(height - 1) % leaders`. That is only correct because the
+schedule is regenerated exactly at `height % leaders === 0` — verified in both
+`addBlock()` and `rebuildState()` — and the new anchor is what makes that
+assumption checkable.
+
+Regression coverage: `test/skip-catchup-and-schedule.js` — ladder trustworthiness
+(5 cases), the anchor round-trip through `saveSchedule`/`loadSchedule`, legacy
+acceptance, the pre-R35 comparison failing on the same file, and rotation
+determinism across a simulated restart. Eleven of its twelve cases fail against
+the code before this change.
+
 ## Drill results (run 2026-12-04 — v2.4.0 + liveness fixes, 14/14 PASS)
 
 Run on a dedicated 12-core / 22 GB host (Docker Engine, WSL2). The previous

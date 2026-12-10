@@ -33,6 +33,8 @@ const tests = [
     'block-rank.js',
     'schedule-persist.js',
     'skip-early.js',
+    'skip-catchup-and-schedule.js',
+    'tx-limits.js',
     'layer-h.js',
     'poss-block-prune.js',
     'block-apply-serialization.js',
@@ -59,6 +61,7 @@ const tests = [
     'commit-hash.js',
     'vote-proof-wiring.js',
     'force-finalize-relay.js',
+    'ff-message-validation.js',
     'image-sharp.js'
 ]
 

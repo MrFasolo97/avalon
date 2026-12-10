@@ -233,9 +233,33 @@ let config = {
             // partitions. When false, the chain halts until quorum is reached — safer.
             forceFinalizeFallback: false,
         },
-        // 241600: only txLimits change — matches existing new_net deploy
+        // 241600: only txLimits change — matches existing new_net deploy.
+        //
+        // IMPORTANT — read() merges history entries with a SHALLOW Object.assign,
+        // so a `txLimits` entry REPLACES the whole table instead of merging key by
+        // key. Writing `{28: 0}` here therefore did not "enable COMMENT_EDIT and
+        // leave everything else alone": it dropped every earlier key, and a missing
+        // key means ALLOWED in transaction.js. The effective table from this height
+        // is the full one spelled out below.
+        //
+        // It is spelled out on purpose so the security-relevant decision is
+        // reviewable instead of being a side effect of an absent key. The VALUES
+        // are exactly what `{28: 0}` already produced, so this is behaviour
+        // preserving: TRANSFER_VT (14) and TRANSFER_BW (15) are no longer
+        // master-only from here, and UNSET_SIG_THRESHOLD (23) and
+        // NEW_ACCOUNT_WITH_BW (24) are enabled.
+        //
+        // This height is FINALISED on new_net/mainnet: changing any value here
+        // would make every node that revalidates these blocks reject transactions
+        // it previously accepted, i.e. a consensus fork. A different policy needs a
+        // NEW fork height, not an edit to this one.
         241600: {
             txLimits: {
+                14: 0,
+                15: 0,
+                19: 0,
+                23: 0,
+                24: 0,
                 28: 0
             }
         },
@@ -261,6 +285,36 @@ let config = {
             haltBreakerMs: 21000,
             leaderStandbys: 5
         },
+        // Q1-fix: restore the transaction limits that the 241,600 entry dropped.
+        //
+        // `read()` merges history with a shallow Object.assign, so the 241,600
+        // entry (which only named type 28) replaced the whole table and left
+        // TRANSFER_VT (14) / TRANSFER_BW (15) unrestricted and
+        // UNSET_SIG_THRESHOLD (23) / NEW_ACCOUNT_WITH_BW (24) enabled. That entry
+        // is finalised, so the correction has to be a NEW fork height rather than
+        // an edit: changing 241,600 would make every node revalidating those blocks
+        // reject transactions it already accepted.
+        //
+        // Height: 2 days after the halt head 13,320,067 at 3 s per block
+        // (57,600 blocks), rounded up to the next epoch boundary because every
+        // other fork height is a multiple of `leaders` and the epoch schedule is
+        // regenerated exactly at `height % leaders === 0`.
+        //   13,320,067 + 57,600 = 13,377,667 -> 13,377,670
+        //
+        // The table is spelled out in full on purpose: a partial entry here would
+        // drop the keys it omits, which is exactly the defect being corrected.
+        // COMMENT_EDIT (28) stays enabled - that part of the 241,600 change was
+        // intended and is not reverted.
+        13377670: {
+            txLimits: {
+                14: 2,
+                15: 2,
+                19: 0,
+                23: 1,
+                24: 1,
+                28: 0
+            }
+        },
         // Layer H flag day: strict skips validation + standby promotion.
         // Effective rotation change applies at the first epoch boundary >= H_standby.
         13400000: {
@@ -275,6 +329,11 @@ let config = {
         }
     },
     read: (blockNum) => {
+        // NOTE: entries are merged with a SHALLOW Object.assign. A key whose value
+        // is a plain object (txLimits, activation gates, …) is REPLACED wholesale
+        // by a later history entry, never merged key by key. Spell the full object
+        // out in that entry, or the keys you omit silently fall back to their
+        // default (and for txLimits, a missing type means ALLOWED).
         let finalConfig = {}
         let latestHf = 0
         const historyKeys = Object.keys(config.history).map(Number)

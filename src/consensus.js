@@ -1706,7 +1706,13 @@ let consensus = {
         const candidateHashes = candidates.map(c => c.block.hash)
         consensus.ffProposals = { height, proposals: {}, respondents: {}, respondentTs: {} }
         candidates.forEach(c => { consensus.ffProposals.proposals[c.block.hash] = c })
-        if (consensus.getActiveLeaderKey(ownName)) {
+        // R36: holding an active key is not enough — we must also be in the set the
+        // threshold is computed over. Otherwise a jailed/absent node (still in the
+        // epoch shuffle) votes for itself and its count is compared against a
+        // denominator that excludes it.
+        const ffActive = consensus.getActiveLeaderKey(ownName)
+        const ffActives = consensus.eligibleLeaders(height)
+        if (ffActive && ffActives.indexOf(ownName) !== -1) {
             let ownHash = winner.block.hash
             // Monotone (doc §5.5.3): never move our own FF vote to a worse rank.
             // Compare against the rank recorded when we voted, so this still works
@@ -1719,7 +1725,10 @@ let consensus = {
             consensus.ffProposals.respondentTs[ownName] = Date.now()
             if (ownHash === winner.block.hash)
                 consensus.ffVote = { height: height, hash: ownHash, rank: chain.deriveBlockRank(winner.block) }
-        }
+        } else if (ffActive)
+            logr.cons('FF: not voting locally at ' + height
+                + ' — ' + ownName + ' is not in eligibleLeaders [' + ffActives.join(',') + ']')
+        // No active key at all: nothing to do, R22 gates the broadcast.
 
         // R22: only an ACTIVE leader may propose a force-finalize round.
         //
@@ -1786,12 +1795,30 @@ let consensus = {
         const activeLeadersCount = consensus.eligibleLeaders(height).length
         const quorumThreshold = consensus._getQuorumThreshold()
         const respondents = consensus.ffProposals.respondents
-        const respondentCount = Object.keys(respondents).length
 
-        // Count votes per hash among respondents
+        // R36: count the tally over the SAME set the threshold divides by.
+        //
+        // The threshold is `quorumSize(eligibleLeaders(height))`, but the tally
+        // used to add up every entry in `respondents`. A node that still holds an
+        // active leader key (it is in the epoch shuffle) but has been excluded
+        // from `eligibleLeaders(height)` -- jailed, or absent under `lastTurn` --
+        // could therefore propose a round, record its own vote, and be counted.
+        // That is a vote from a signer the denominator does not recognise, i.e. a
+        // quorum the eligible set never granted. R29 fixed the incoming-vote guard
+        // and the reported denominator; this closes the local-vote/tally side.
+        const eligibleSet = new Set(consensus.eligibleLeaders(height))
         const hashVotes = {}
-        for (const hash of Object.values(respondents)) 
+        let respondentCount = 0
+        for (const name of Object.keys(respondents)) {
+            if (!eligibleSet.has(name)) {
+                logr.cons('FF tally: ignoring respondent ' + name
+                    + ' (not in eligibleLeaders at ' + height + ')')
+                continue
+            }
+            const hash = respondents[name]
             hashVotes[hash] = (hashVotes[hash] || 0) + 1
+            respondentCount++
+        }
         
 
         const bestHash = Object.keys(hashVotes).length > 0

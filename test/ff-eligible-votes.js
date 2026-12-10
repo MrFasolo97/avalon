@@ -169,5 +169,10 @@ test('qcEligible() uses eligibleLeaders(), so the QC threshold cannot diverge', 
         'the QC eligible set must be the canonical five, not the collapsed active view')
 })
 
+// R36 is asserted by inspection rather than here: driving _resolveForceFinalize
+// to the tally needs the retry ladder and a real candidate/apply path that this
+// harness does not provide (same limitation as the precommit test above), and a
+// test that cannot fail without the fix is worse than no test.
+
 console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED') + ' (' + passed + ' passed, ' + failed + ' failed)')
 process.exit(failed === 0 ? 0 : 1)

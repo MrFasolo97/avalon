@@ -159,29 +159,26 @@ const leaderHealth = {
         return l.jail.untilBlock > h
     },
 
-    // A leader is eligible for the quorum denominator at height `h` iff it has
-    // had a scheduled turn in the CURRENT epoch and that most recent turn was
-    // NOT demonstrably skipped (plan §6.3: absent(X) = miner(lastTurn(X)) ≠ X).
+    // A leader is eligible for the quorum denominator at height `h` iff its most
+    // recent scheduled turn was NOT demonstrably skipped
+    // (plan §6.3: absent(X) = miner(lastTurn(X)) ≠ X).
     // Layer H: additionally excludes jailed leaders.
+    //
+    // R38: absence is NOT cleared by an epoch change. Re-including absent leaders
+    // merely because a new epoch started deadlocked the two-down case: at every
+    // epoch boundary E jumped 3 -> 5 and q 3 -> 4 while only three leaders were
+    // alive, so no block could be produced to record their new turn, so they were
+    // never skipped again and could never be jailed. The leader stays out until it
+    // produces (recordProduced clears `absent`) or a heartbeat un-jails it.
+    // eligibleLeaders() tops the set back up to quorumMin when a transient mass
+    // absence would otherwise shrink the denominator below the floor.
     isEligible: (name, h) => {
         const l = leaderHealth.leaders[name]
         if (!l) return false
         if (leaderHealth.isJailed(name, h)) return false
         // If the leader was never scheduled, it is not eligible.
         if (l.lastScheduledTurn < 0) return false
-        if (!l.absent) return true
-        // Its most recent turn was taken by a backup: drop it from the
-        // denominator so the remaining leaders can still reach quorum.
-        //
-        // Absence is scoped to the epoch of that turn. A new epoch gives every
-        // leader a fresh turn, so waiting for it is meaningful again — keeping
-        // it out until it produces would let a single outage shrink the quorum
-        // to the one node that happens to have produced last (observed on the
-        // drills: E collapsed to 1 and nothing could be certified).
-        const leaders = leaderHealth.configAt(h).leaders
-        if (!leaders || leaders <= 0) return true
-        const epochOf = (height) => Math.floor((height - 1) / leaders)
-        return epochOf(l.lastScheduledTurn) !== epochOf(h)
+        return !l.absent
     },
 
     // Process one finalised block. `schedule` is the epoch schedule in force at

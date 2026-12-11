@@ -175,6 +175,20 @@ test('a produced leader is eligible', () => {
     assert.strictEqual(leaderHealth.isEligible('alice', 1), true)
 })
 
+test('R38: an absent leader stays ineligible across an epoch boundary until it produces', () => {
+    reset()
+    // leaders=3: height 3 is the last of epoch 0, height 4 the first of epoch 1.
+    // alice is scheduled at 3 but bob produces, so alice's turn is skipped.
+    leaderHealth.processBlock(block(3, 'bob', ['alice']), null)
+    assert.strictEqual(leaderHealth.get('alice').absent, true)
+    assert.strictEqual(leaderHealth.isEligible('alice', 3), false)
+    assert.strictEqual(leaderHealth.isEligible('alice', 4), false,
+        'a new epoch alone must not re-include an absent leader')
+    // Producing in the new epoch proves liveness and restores eligibility.
+    leaderHealth.processBlock(block(4, 'alice', []), null)
+    assert.strictEqual(leaderHealth.isEligible('alice', 4), true)
+})
+
 console.log('\n--- rebuild determinism ---')
 
 test('rebuild from blocks produces the same state as incremental processing', () => {

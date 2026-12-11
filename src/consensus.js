@@ -196,6 +196,23 @@ let consensus = {
             if (set.length) base = set
         }
         const eligible = base.filter(name => leaderHealth.isEligible(name, h))
+        // R38: do not let a transient mass absence shrink the denominator below
+        // the quorum floor. Top up with absent-but-not-jailed leaders in a
+        // deterministic order; jailed leaders stay out. With two leaders TRULY
+        // down, E stays at the three live leaders (no top-up), so q=3 and the
+        // chain keeps producing instead of stalling at every epoch boundary.
+        const floor = Number.isInteger(config.quorumMin) && config.quorumMin > 0
+            ? config.quorumMin : 3
+        if (eligible.length > 0 && eligible.length < floor) {
+            const chosen = new Set(eligible)
+            const extras = base
+                .filter(name => !chosen.has(name) && !leaderHealth.isJailed(name, h))
+                .sort()
+            for (const name of extras) {
+                if (eligible.length >= floor) break
+                eligible.push(name)
+            }
+        }
         if (eligible.length === 0) return base
         return eligible
     },
@@ -1793,20 +1810,16 @@ let consensus = {
         // `activeLeaders()` could say "2/1 respondents" at an epoch boundary,
         // which made a lost quorum look impossible to read.
         const activeLeadersCount = consensus.eligibleLeaders(height).length
+        const eligibleSet = new Set(consensus.eligibleLeaders(height))
         const quorumThreshold = consensus._getQuorumThreshold()
         const respondents = consensus.ffProposals.respondents
 
         // R36: count the tally over the SAME set the threshold divides by.
-        //
-        // The threshold is `quorumSize(eligibleLeaders(height))`, but the tally
-        // used to add up every entry in `respondents`. A node that still holds an
-        // active leader key (it is in the epoch shuffle) but has been excluded
-        // from `eligibleLeaders(height)` -- jailed, or absent under `lastTurn` --
-        // could therefore propose a round, record its own vote, and be counted.
-        // That is a vote from a signer the denominator does not recognise, i.e. a
-        // quorum the eligible set never granted. R29 fixed the incoming-vote guard
-        // and the reported denominator; this closes the local-vote/tally side.
-        const eligibleSet = new Set(consensus.eligibleLeaders(height))
+        // A node that still holds an active leader key (it is in the epoch
+        // shuffle) but is not in the threshold's set -- jailed, or absent under
+        // `lastTurn` -- must not propose a round, record its own vote, and be
+        // counted. That is a vote from a signer the denominator does not
+        // recognise, i.e. a quorum the eligible set never granted.
         const hashVotes = {}
         let respondentCount = 0
         for (const name of Object.keys(respondents)) {

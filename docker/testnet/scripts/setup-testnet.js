@@ -33,6 +33,31 @@ function cli(args, signKey, signName) {
     return out
 }
 
+// The CLI returns a tx hash as soon as the transaction is broadcast; the
+// transaction can still be rejected at block inclusion (bandwidth/nonce). Read
+// the resulting chain state instead of trusting the hash, otherwise an account
+// can be marked "created" while it never exists on chain.
+function getAccount(name) {
+    const raw = run(`curl -s ${API}/account/${name} 2>/dev/null`)
+    if (!raw || raw.startsWith('Error:')) return null
+    try {
+        const acc = JSON.parse(raw)
+        return acc && acc.name === name ? acc : null
+    } catch (e) {
+        return null
+    }
+}
+
+// Wait up to `blocks` new blocks for `fn` to return a truthy value.
+function waitFor(fn, blocks) {
+    for (let i = 0; i < blocks; i++) {
+        waitBlocks(1)
+        const value = fn()
+        if (value) return value
+    }
+    return null
+}
+
 function genKeypair() {
     let priv, pub
     do {
@@ -53,13 +78,13 @@ function getBlockCount() {
 
 function waitBlocks(n) {
     const target = getBlockCount() + n
-    const deadline = Date.now() + 120000
+    const deadline = Date.now() + 300000
     while (Date.now() < deadline) {
         const h = getBlockCount()
         if (h >= target) return
         execSync('sleep 2')
     }
-    console.error('TIMEOUT: waited 120s for ' + n + ' block(s), giving up')
+    console.error('TIMEOUT: waited 300s for ' + n + ' block(s), giving up')
 }
 
 async function main() {
@@ -81,47 +106,83 @@ async function main() {
 
     console.log('\n--- Creating accounts ---')
     for (const m of miners) {
-        for (let attempt = 0; attempt < 30; attempt++) {
+        let created = false
+        for (let attempt = 0; attempt < 30 && !created; attempt++) {
             const r = cli(`account ${m.pub} ${m.name}`)
             if (r) {
-                console.log(`  ✓ ${m.name} created`)
-                // write config early so miner container can start syncing ASAP
-                fs.writeFileSync(`${cfgDir}/${m.name}.json`, JSON.stringify(m, null, 2))
-                break
+                const acc = waitFor(() => getAccount(m.name), 5)
+                if (acc) {
+                    console.log(`  ✓ ${m.name} created`)
+                    // write config early so miner container can start syncing ASAP
+                    fs.writeFileSync(`${cfgDir}/${m.name}.json`, JSON.stringify(m, null, 2))
+                    created = true
+                    waitBlocks(1)
+                    break
+                }
             }
             console.log(`  retry ${m.name} (block ${attempt})...`)
             waitBlocks(1)
         }
+        if (!created) throw new Error('account creation failed for ' + m.name)
     }
 
     console.log('\n--- Transferring tokens ---')
     waitBlocks(3)
     for (const m of miners) {
-        for (let attempt = 0; attempt < 30; attempt++) {
+        let funded = false
+        for (let attempt = 0; attempt < 30 && !funded; attempt++) {
             const r = cli(`transfer ${m.name} 100000`)
             if (r) {
-                console.log(`  ✓ ${m.name} transfer`)
-                break
+                const acc = waitFor(() => {
+                    const a = getAccount(m.name)
+                    return a && Number(a.balance) >= 100000 ? a : null
+                }, 5)
+                if (acc) {
+                    console.log(`  ✓ ${m.name} transfer`)
+                    funded = true
+                    waitBlocks(1)
+                    break
+                }
             }
             console.log(`  retry ${m.name} transfer (block ${attempt})...`)
             waitBlocks(1)
         }
+        if (!funded) throw new Error('transfer failed for ' + m.name)
     }
 
     console.log('\n--- Enabling nodes (waiting for bandwidth to grow) ---')
     waitBlocks(40)
     for (const m of miners) {
-        for (let attempt = 0; attempt < 60; attempt++) {
+        let enabled = false
+        for (let attempt = 0; attempt < 60 && !enabled; attempt++) {
             const r = cli(`enable-node ${m.pub}`, m.priv, m.name)
             if (r) {
-                console.log(`  ✓ ${m.name} enabled`)
-                fs.writeFileSync(`${cfgDir}/${m.name}.json`, JSON.stringify(m, null, 2))
-                break
+                const acc = waitFor(() => {
+                    const a = getAccount(m.name)
+                    return a && a.pub_leader ? a : null
+                }, 5)
+                if (acc) {
+                    console.log(`  ✓ ${m.name} enabled`)
+                    fs.writeFileSync(`${cfgDir}/${m.name}.json`, JSON.stringify(m, null, 2))
+                    enabled = true
+                    waitBlocks(1)
+                    break
+                }
             }
             console.log(`  retry ${m.name} enable-node (block ${attempt})...`)
             waitBlocks(3)
         }
+        if (!enabled) throw new Error('enable-node failed for ' + m.name)
     }
+
+    // Start the miners BEFORE voting. They wait for this marker; if the votes
+    // move the active set to miners that are not running yet, the dtube
+    // bootstrap can leave the rotation and the chain stalls before `.env` is
+    // ever written.
+    const env = miners.map(m =>
+        `${m.name.toUpperCase()}_PUB=${m.pub}\n${m.name.toUpperCase()}_PRIV=${m.priv}`
+    ).join('\n')
+    fs.writeFileSync(`${cfgDir}/.env`, env)
 
     console.log('\n--- Waiting for miners to connect (configs written, miners should start soon) ---')
     waitBlocks(5)
@@ -130,22 +191,28 @@ async function main() {
 
     console.log('\n--- Voting for leaders ---')
     for (const m of miners) {
-        for (let attempt = 0; attempt < 30; attempt++) {
+        let voted = false
+        for (let attempt = 0; attempt < 30 && !voted; attempt++) {
             const r = cli(`vote-leader ${m.name}`)
             if (r) {
-                console.log(`  ✓ ${m.name} voted`)
-                break
+                // vote-leader is signed by the master (cli's default signer), so
+                // the vote is recorded in the MASTER's approves list.
+                const acc = waitFor(() => {
+                    const a = getAccount(MASTER)
+                    return a && Array.isArray(a.approves) && a.approves.includes(m.name) ? a : null
+                }, 5)
+                if (acc) {
+                    console.log(`  ✓ ${m.name} voted`)
+                    voted = true
+                    waitBlocks(1)
+                    break
+                }
             }
             console.log(`  retry ${m.name} vote-leader (block ${attempt})...`)
             waitBlocks(1)
         }
+        if (!voted) throw new Error('vote-leader failed for ' + m.name)
     }
-
-    // Write consolidated env
-    const env = miners.map(m =>
-        `${m.name.toUpperCase()}_PUB=${m.pub}\n${m.name.toUpperCase()}_PRIV=${m.priv}`
-    ).join('\n')
-    fs.writeFileSync(`${cfgDir}/.env`, env)
 
     console.log('\n=== Setup Complete ===')
     console.log('Keys written to', cfgDir)

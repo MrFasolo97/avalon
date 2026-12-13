@@ -52,6 +52,48 @@ function canonicalEligible(names) {
     return Array.from(seen).sort()
 }
 
+// Single deterministic eligibility resolver for BOTH the live quorum and the
+// historical vote-proof verifier (R41). `base` is the chain-derived epoch leader
+// set for the height; `isEligible(name)` / `isJailed(name)` are evaluated at
+// that same height. The result is canonical (sorted, deduped):
+//
+//   * filter the base by eligibility;
+//   * if the filter is not empty but below `quorumMin`, top up from the
+//     non-jailed remainder of the base, in canonical order (the live R38 rule);
+//   * if the filter is empty, fall back to the base set (the live genesis /
+//     full-absence rule).
+//
+// Both callers MUST start from the same base for the same height; the resolver
+// makes the rest identical by construction, so a certificate accepted live is
+// accepted by fork choice (and vice versa).
+function resolveEligible(base, opts) {
+    const canonicalBase = canonicalEligible(Array.isArray(base) ? base : [])
+    if (canonicalBase.length === 0) return []
+    const isEligible = opts && typeof opts.isEligible === 'function'
+        ? opts.isEligible : () => true
+    const isJailed = opts && typeof opts.isJailed === 'function'
+        ? opts.isJailed : () => false
+    const floor = opts && Number.isInteger(opts.quorumMin) && opts.quorumMin > 0
+        ? opts.quorumMin : 3
+    const eligible = canonicalBase.filter(name => {
+        try { return isEligible(name) === true } catch (e) { return false }
+    })
+    if (eligible.length === 0) return canonicalBase
+    if (eligible.length < floor) {
+        const chosen = new Set(eligible)
+        for (const name of canonicalBase) {
+            if (eligible.length >= floor) break
+            if (chosen.has(name)) continue
+            let jailed = true
+            try { jailed = isJailed(name) === true } catch (e) { jailed = true }
+            if (jailed) continue
+            eligible.push(name)
+            chosen.add(name)
+        }
+    }
+    return canonicalEligible(eligible)
+}
+
 function isPhase(r) {
     return r === PRECOMMIT || r === COMMIT
 }
@@ -284,6 +326,7 @@ module.exports = {
     blockQuorum,
     legacyForceFinalizeQuorum,
     canonicalEligible,
+    resolveEligible,
     createLedger,
     recordVote,
     lockedOn,

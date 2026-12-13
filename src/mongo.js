@@ -19,60 +19,90 @@ let mongo = {
     // and snapshot code can assert it is never part of the swapped state.
     rollbackMarkerCollection: rollbackMarker.collection,
     init: (cb) => {
-        MongoClient.connect(db_url, {
-            useNewUrlParser: true,
-            useUnifiedTopology: true
-        }, async function(err, client) {
-            if (err) {
+        // R39: validate the persistence timeouts before the first connection and
+        // make them explicit at every layer (server selection, connect, pool wait,
+        // socket). An unvalidated PERSIST_MAX_MS produced `maxTimeMS: NaN`, which
+        // the driver ignores, leaving writes unbounded.
+        const persistTimeout = require('./persistTimeout')
+        const persistMs = persistTimeout.persistMaxMs()
+        const socketMs = persistTimeout.dbSocketTimeoutMs()
+        // Driver 7 removed the callback overloads; keep the connect retry and the
+        // init sequence on the promise API so the same code also runs on v4.
+        const connect = async () => {
+            let client = null
+            try {
+                client = await MongoClient.connect(db_url, {
+                    serverSelectionTimeoutMS: persistMs,
+                    connectTimeoutMS: persistMs,
+                    waitQueueTimeoutMS: persistMs,
+                    socketTimeoutMS: socketMs
+                })
+            } catch (err) {
                 // A node restarted together with MongoDB (a coordinated resume /
                 // flag day) can reach this before mongo has finished booting, and
                 // a transient connection error used to kill the process — half the
                 // network crashed on every restart (drills G10/G11). Retry with a
                 // small backoff before giving up: nothing has been set up yet, so
-                // re-running init() is safe.
+                // re-running the connect is safe.
                 if ((mongo._connectAttempts = (mongo._connectAttempts || 0) + 1) < 30) {
                     logr.warn('MongoDB not ready (' + err.message + '), retry '
                         + mongo._connectAttempts + '/30 in 2s')
-                    return setTimeout(() => mongo.init(cb), 2000)
+                    setTimeout(connect, 2000)
+                    return
                 }
-                logr.fatal('MongoDB connection failed: ' + err.message); process.exit(1)
+                logr.fatal('MongoDB connection failed: ' + err.message)
+                return process.exit(1)
             }
             mongo._connectAttempts = 0
             mongo.client = client
             mongo.dbName = db_name
             db = client.db(db_name)
-            this.db = db
             mongo.db = db
             try {
-                await this.db.executeDbAdminCommand({
+                // v7 removed Db.executeDbAdminCommand; Admin.command works on
+                // both driver generations.
+                await db.admin().command({
                     setParameter: 1,
                     internalQueryExecMaxBlockingSortBytes: 335544320
                 })
             } catch (e) {}
-            logr.info('Connected to '+db_url.replace(/\/\/[^@/]*@/, '//[REDACTED]@')+'/'+this.db.databaseName)
+            logr.info('Connected to '+db_url.replace(/\/\/[^@/]*@/, '//[REDACTED]@')+'/'+db.databaseName)
+            logr.info('Mongo timeouts: write=' + persistMs + 'ms socket=' + socketMs
+                + 'ms poolWait=' + persistMs + 'ms')
 
-            let state = await this.db.collection('state').findOne({_id: 0})
+            const state = await db.collection('state').findOne({_id: 0})
 
             // MongoDB init stops here when using blocks BSON store
             if (process.env.BLOCKS_DIR)
                 return cb(state)
 
             // If a rebuild is specified, drop the database
-            if (process.env.REBUILD_STATE === '1' && (!state || !state.headBlock))
-                return db.dropDatabase(() => mongo.initGenesis().then(cb))
+            if (process.env.REBUILD_STATE === '1' && (!state || !state.headBlock)) {
+                await db.dropDatabase()
+                await mongo.initGenesis()
+                return cb()
+            }
 
             // check if genesis block exists or not
-            db.collection('blocks').findOne({_id: 0}, function(err, genesis) {
-                if (err) throw err
+            try {
+                const genesis = await db.collection('blocks').findOne({_id: 0})
                 if (genesis) {
                     if (genesis.hash !== config.originHash) {
                         logr.fatal('Block #0 hash doesn\'t match config. Did you forget to db.dropDatabase() ?')
-                        process.exit(1)
+                        return process.exit(1)
                     }
-                    cb(state)
-                } else mongo.initGenesis().then(cb)
-            })
-            
+                    return cb(state)
+                }
+                await mongo.initGenesis()
+                return cb()
+            } catch (e) {
+                logr.fatal('MongoDB init failed: ' + (e && e.message ? e.message : e))
+                return process.exit(1)
+            }
+        }
+        connect().catch(e => {
+            logr.fatal('MongoDB init failed: ' + (e && e.message ? e.message : e))
+            process.exit(1)
         })
     },
     initGenesis: async () => {
@@ -164,29 +194,24 @@ let mongo = {
         await db.collection('contents').createIndex({ts:1})
         await db.collection('contents').createIndex({author:1})
     },
-    fillInMemoryBlocks: (cb,headBlock) => {
+    fillInMemoryBlocks: async (cb,headBlock) => {
         let query = {}
         if (headBlock && Number.isInteger(headBlock) && headBlock > 0) query._id = {$lt: headBlock}
         const target = mongo._rebuildOriginalDb || db
-        target.collection('blocks').find(query, {
+        const blocks = await target.collection('blocks').find(query, {
             sort: {_id: -1},
             limit: config.ecoBlocksIncreasesSoon ? config.ecoBlocksIncreasesSoon : config.ecoBlocks
-        }).toArray(function(err, blocks) {
-            if (err) throw err
-            chain.recentBlocks = blocks.reverse()
-            eco.loadHistory()
-            cb()
+        }).toArray()
+        chain.recentBlocks = blocks.reverse()
+        eco.loadHistory()
+        cb()
+    },
+    lastBlock: async () => {
+        const target = mongo._rebuildOriginalDb || db
+        return await target.collection('blocks').findOne({}, {
+            sort: {_id: -1}
         })
     },
-    lastBlock: () => new Promise((rs,rj) => {
-        const target = mongo._rebuildOriginalDb || db
-        target.collection('blocks').findOne({}, {
-            sort: {_id: -1}
-        }, function(err, block) {
-            if (err) return rj(err)
-            rs(block)
-        })
-    }),
     // Automatic reorg primitives. `truncateBlocks` removes the minority tail;
     // `resetDerivedState` restores the newest state snapshot at/below the
     // ancestor (never drops the database), leaving the validated block store
@@ -198,14 +223,12 @@ let mongo = {
     // it in only on success. On any failure the temp DB is discarded and the
     // original database remains the active one, so a rebuild failure never
     // leaves the node with an empty active database.
-    truncateBlocks: (height) => new Promise((rs, rj) => {
-        if (!Number.isInteger(height) || height < 0) return rj(new Error('Invalid block height'))
+    truncateBlocks: async (height) => {
+        if (!Number.isInteger(height) || height < 0) throw new Error('Invalid block height')
         const target = mongo._rebuildOriginalDb || db
-        target.collection('blocks').deleteMany({_id: {$gt: height}}, (e, res) => {
-            if (e) return rj(e)
-            rs(res && res.deletedCount)
-        })
-    }),
+        const res = await target.collection('blocks').deleteMany({_id: {$gt: height}})
+        return res && res.deletedCount
+    },
     hasStateSnapshotAtOrBelow: (height) => {
         const stateSnapshot = require('./stateSnapshot')
         return stateSnapshot.latestAtOrBelow(height).then(h => h !== null)
@@ -245,6 +268,16 @@ let mongo = {
 
         // Indexes on the temp DB so replay/write paths behave like production.
         await mongo.addMongoIndexes()
+
+        // R39: the restored checkpoint still carries the snapshot's write
+        // sequence. Bump it above every sequence issued so far, so a checkpoint
+        // write that was already in flight before the restore can no longer match
+        // and overwrite the restored document.
+        try {
+            const leaderHealth = require('./leaderHealth')
+            if (leaderHealth.markCheckpointRestored)
+                await leaderHealth.markCheckpointRestored(tempDb)
+        } catch (e) {}
 
         // The resolved height is the exact point the caller must replay from.
         return snapshotHeight
@@ -429,26 +462,33 @@ let mongo = {
                 return cb('blocks mongo dump files not found')
             }
 
-        // Drop the existing blocks collection and replace with the dump
-        db.collection('blocks').drop(async (e,ok) => {
-            if (!ok) return cb('Failed to drop existing blocks data')
+        // Drop the existing blocks collection and replace with the dump.
+        // Driver 7 returns a promise from drop(); keep the same failure signal.
+        const importBlocks = async () => {
+            try {
+                const ok = await db.collection('blocks').drop()
+                if (!ok) return cb('Failed to drop existing blocks data')
 
-            if (process.env.UNZIP_BLOCKS === '1') {
-                spawnSync('unzip',[dump_location,'-d',dump_dir])
-                logr.info('Finished unzipping, importing blocks now...')
-            } else
-                logr.info('Importing blocks for rebuild...')
+                if (process.env.UNZIP_BLOCKS === '1') {
+                    spawnSync('unzip',[dump_location,'-d',dump_dir])
+                    logr.info('Finished unzipping, importing blocks now...')
+                } else
+                    logr.info('Importing blocks for rebuild...')
 
-            await mongo.restore(mongoUri,dump_dir)
-            let gBlock = await db.collection('blocks').findOne({_id: 0})
-            let block = await mongo.lastBlock()
-            if (!gBlock) return cb('Genesis block not found in dump')
-            if (gBlock.hash !== config.originHash) return cb('Genesis block hash in dump does not match config.originHash')
+                await mongo.restore(mongoUri,dump_dir)
+                let gBlock = await db.collection('blocks').findOne({_id: 0})
+                let block = await mongo.lastBlock()
+                if (!gBlock) return cb('Genesis block not found in dump')
+                if (gBlock.hash !== config.originHash) return cb('Genesis block hash in dump does not match config.originHash')
 
-            logr.info('Finished importing ' + block._id + ' blocks')
-            chain.restoredBlocks = block._id
-            cb(null)
-        })
+                logr.info('Finished importing ' + block._id + ' blocks')
+                chain.restoredBlocks = block._id
+                cb(null)
+            } catch (e) {
+                cb(e)
+            }
+        }
+        importBlocks()
     }
 } 
 

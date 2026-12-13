@@ -42,13 +42,28 @@ let divergence = {
         // local head's adaptive eligibility. Flat input.eligible/quorum remains
         // supported for unit tests and simple callers.
         const contexts = new Map()
+        // A resolver may return null/undefined when the chain context for that
+        // height cannot be reconstructed (R41). That is NOT "no eligible
+        // signers": the proof must fail closed, never be checked against a
+        // silently different denominator.
         const contextAt = (height) => {
             if (contexts.has(height)) return contexts.get(height)
             let eligible = input.eligibleAt ? input.eligibleAt(height) : input.eligible
-            eligible = eligible || []
-            const quorum = input.quorumAt
-                ? input.quorumAt(height, eligible)
-                : (input.quorum !== undefined ? input.quorum : undefined)
+            if (eligible === null || eligible === undefined) {
+                const missing = { missing: true }
+                contexts.set(height, missing)
+                return missing
+            }
+            if (eligible instanceof Set) eligible = Array.from(eligible)
+            else if (!Array.isArray(eligible)) eligible = []
+            let quorum
+            if (input.quorumAt) quorum = input.quorumAt(height, eligible)
+            else if (input.quorum !== undefined) quorum = input.quorum
+            if (quorum !== undefined && !Number.isFinite(quorum)) {
+                const missing = { missing: true }
+                contexts.set(height, missing)
+                return missing
+            }
             const context = { eligible, quorum }
             contexts.set(height, context)
             return context
@@ -59,6 +74,9 @@ let divergence = {
             ? { height: local.height, hash: local.hash, votes: local.proof }
             : Object.assign({ height: local.height, hash: local.hash }, local.proof || {})
         const localCtx = contextAt(local.height)
+        // Without a local context we cannot tell a valid incumbent from an
+        // invalid one; refusing is the only safe answer (R41).
+        if (localCtx.missing) return null
         const localScore = Object.assign({ height: local.height, hash: local.hash },
             voteProof.verifyProof(localProof, { verifySignature: verify,
                 eligible: localCtx.eligible, quorum: localCtx.quorum }))
@@ -77,6 +95,9 @@ let divergence = {
                 ? { height: peer.height, hash: hash, votes: peer.proof }
                 : Object.assign({ height: peer.height, hash: hash }, peer.proof || {})
             const peerCtx = contextAt(peer.height)
+            // A peer proof whose height context cannot be reconstructed is not
+            // evidence: skip it instead of validating it against a wrong set.
+            if (peerCtx.missing) continue
             const score = Object.assign({ height: peer.height, hash: hash },
                 voteProof.verifyProof(peerProof, { verifySignature: verify,
                     eligible: peerCtx.eligible, quorum: peerCtx.quorum }))

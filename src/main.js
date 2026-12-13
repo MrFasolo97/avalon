@@ -25,6 +25,15 @@ if (currentNodeV < 24) {
     process.exit(1)
 } else logr.info('Correctly using NodeJS v'+process.versions.node)
 
+// R39: validate the persistence timeouts at startup, so a bad PERSIST_MAX_MS
+// (NaN/0/negative) or a clamped socket timeout is visible before the first
+// write instead of silently becoming an unbounded Mongo operation.
+const persistTimeout = require('./persistTimeout')
+const persistLimits = persistTimeout.validatePersistTimeouts()
+logr.info('Persistence timeouts: write=' + persistLimits.persistMaxMs
+    + 'ms checkpointWait=' + persistLimits.checkpointWaitMs
+    + 'ms socket=' + persistLimits.dbSocketTimeoutMs + 'ms')
+
 let erroredRebuild = false
 
 // init the database and load most recent blocks in memory directly
@@ -88,11 +97,14 @@ mongo.init(async function(state) {
         chain.restoredBlocks = block._id
         let blkScheduleStart = rebuildResumeBlock-1 - (rebuildResumeBlock-1)%config.leaders
         if (!blocks.isOpen)
-            mongo.fillInMemoryBlocks(() => 
-                db.collection('blocks').findOne({_id:rebuildResumeBlock-1 - (rebuildResumeBlock-1)%config.leaders},(e,b) => {
+            mongo.fillInMemoryBlocks(() =>
+                db.collection('blocks').findOne({_id:rebuildResumeBlock-1 - (rebuildResumeBlock-1)%config.leaders}).then(b => {
                     chain.schedule = chain.minerSchedule(b)
                     chain.saveSchedule()
                     startRebuild(rebuildResumeBlock)
+                }, e => {
+                    logr.error('Could not load the rebuild schedule block', e)
+                    throw e
                 }),rebuildResumeBlock)
         else {
             blocks.fillInMemoryBlocks(rebuildResumeBlock)
@@ -118,11 +130,42 @@ mongo.init(async function(state) {
         // All recovery decisions (including a crash between the swap and the
         // `swapped` transition) are centralized in rollbackRecovery.
         const result = await require('./rollbackRecovery').recover({ mongo, blocks, logr })
-        if (!result || !result.head) return
-        // Reload head after truncation so startup continues from consistent state.
-        block = result.head
-        config = require('./config.js').read(block._id)
-        logr.info('Rollback recovery truncated blocks to #' + result.ancestor + '; head is now #' + block._id)
+        if (result && result.head) {
+            // Reload head after truncation so startup continues from consistent state.
+            block = result.head
+            config = require('./config.js').read(block._id)
+            logr.info('Rollback recovery truncated blocks to #' + result.ancestor + '; head is now #' + block._id)
+        }
+
+        // R39: an apply can be interrupted after the block was stored but before
+        // the state flush (and its durable marker) completed. The store head is
+        // then ahead of `state.appliedHead`. Re-executing the block on top of a
+        // partial flush would double balances/rewards, so restore a verified
+        // checkpoint at/below the marker and replay the canonical blocks.
+        const storeHead = block && Number.isInteger(block._id) ? block._id : null
+        const appliedHead = state && Number.isInteger(state.appliedHead)
+            ? state.appliedHead
+            : (state && Number.isInteger(state.headBlock) ? state.headBlock : null)
+        if (state && !Number.isInteger(state.applyVersion) && storeHead !== null)
+            // Databases written before this marker have the old "state head lags
+            // the store head by one" shape. Adopt the store head once; from here
+            // on the marker is written only after the data writes succeed.
+            await db.collection('state').updateOne({ _id: 0 },
+                { $set: { appliedHead: storeHead, headBlock: storeHead, applyVersion: 2 } },
+                { upsert: true })
+        else if (storeHead !== null && appliedHead !== null) {
+            const reconciled = await chain.reconcileIncompleteApply({
+                blockStoreHead: storeHead,
+                appliedHead: appliedHead,
+                restoreSnapshot: (h) => mongo.resetDerivedState(h),
+                replay: (from, to) => new Promise((rs, rj) => chain.rebuildState(from, to,
+                    (e, head) => e ? rj(new Error(String(e))) : rs(head)))
+            })
+            if (reconciled && reconciled.action === 'replayed')
+                logr.warn('Incomplete apply recovered: replayed #' + (reconciled.from + 1)
+                    + '..#' + reconciled.head + ' from a verified state checkpoint')
+        }
+
     })().then(startAfterRecovery).catch(e => {
         logr.fatal('Incomplete rollback recovery failed; refusing to start with possibly inconsistent state: ' + (e && e.message ? e.message : e))
         process.exit(1)
@@ -166,6 +209,26 @@ function startRebuild(startBlock) {
 }
 
 async function startDaemon() {
+    // R40: now that fillInMemoryBlocks() has loaded the head, restore the durable
+    // local-finality floor — but only after verifying the stored hash against the
+    // canonical block at that height. Until then (or on any doubt)
+    // consensus.localFinality() keeps the conservative head fallback. The floor
+    // is read from originalDb(), because it lives outside the temp rebuild/swap
+    // set and must survive an interrupted-apply reconcile.
+    try {
+        const canonicalDb = mongo.originalDb ? mongo.originalDb() : db
+        const finality = await require('./consensus').loadLocalFinality(canonicalDb)
+        if (finality && finality.verified)
+            logr.info('Local finality floor ready at #' + finality.height
+                + ' (durable, verified against the canonical block)')
+        else
+            logr.warn('Local finality floor not durable yet ('
+                + ((finality && finality.reason) || 'unknown')
+                + ') — using the conservative head fallback until it is recorded and verified')
+    } catch (e) {
+        logr.warn('Local finality restore failed: ' + (e && e.message ? e.message : e)
+            + ' — using the conservative head fallback')
+    }
     // R8: warn at startup if automatic snapshots are enabled on a node with
     // leader signing keys: snapshot creation pauses block application and can
     // make a leader miss turns / get jailed.
@@ -229,11 +292,10 @@ function startDaemonAfterLeaderHealth() {
         if (blocks.isOpen)
             chain.schedule = chain.minerSchedule(blocks.read(blkScheduleStart))
         else
-            db.collection('blocks').findOne({_id: blkScheduleStart}, function(err, block) {
-                if (err) throw err
+            db.collection('blocks').findOne({_id: blkScheduleStart}).then(block => {
                 chain.schedule = chain.minerSchedule(block)
                 chain.saveSchedule()
-            })
+            }, err => { throw err })
         if (blocks.isOpen) chain.saveSchedule()
     }
 

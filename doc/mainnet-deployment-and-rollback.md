@@ -488,8 +488,15 @@ proofs advertised by peers in `NODE_STATUS.headVoteProof`. A rollback happens **
 - the competing chain shares a common ancestor with the local store within the
   chain-configured `config.maxReorgDepth` (default `10`); and
 - the ancestor is at or above the **local finality floor**: the last block this node
-  finalized itself with a valid COMMIT quorum. On restart the floor falls back to the
-  current head, which is conservative.
+  finalized itself with a valid COMMIT quorum. The floor is persisted in the
+  `consensusFinality` collection (deliberately outside the state-snapshot swap set, so
+  a rollback cannot replace it with an older snapshotted value). On restart the floor
+  stays at the current head — conservative — until the stored hash is verified against
+  the canonical block at that height. A verified floor still allows a proven reorg to
+  discard a recovery-appended tail above it, but never the finalized prefix. A refusal
+  emits `chain-rollback-refused` with `reason=below-local-finality-floor` (or
+  `no-common-ancestor`); the floor's provenance (`source=local-finalized|head-fallback`,
+  `durable`) is exposed in `GET /consensus.localFinality`.
 
 Otherwise the node fails closed: it keeps its chain, logs `CHAIN DIVERGENCE`, and emits
 `chain-divergence`.

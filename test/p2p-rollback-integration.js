@@ -389,6 +389,9 @@ async function main() {
         await wait(40)
         assert.strictEqual(calls.length, 0)
         assert.ok(logs.some(l => l[0] === 'warn' && String(l[1]).includes('no common ancestor')))
+        const refused = events.find(e => e.name === 'chain-rollback-refused')
+        assert.ok(refused, 'a missing ancestor must emit chain-rollback-refused')
+        assert.strictEqual(refused.payload.reason, 'no-common-ancestor')
     })
 
     await test('fail closed when the ancestor is below the local finality floor', async () => {
@@ -396,7 +399,9 @@ async function main() {
         events.length = 0
         p2p._rollbackPending = false
         const prev = global.consensus.localFinality
-        global.consensus.localFinality = () => ({ height: 7, hash: 'h7' })
+        global.consensus.localFinality = () => ({
+            height: 7, hash: 'h7', source: 'local-finalized', durable: true
+        })
         p2p.sockets = [{
             node_status: {
                 origin_block: 'origin', head_block: 10, head_block_hash: 'majority-head',
@@ -409,6 +414,49 @@ async function main() {
             await wait(40)
             assert.strictEqual(calls.length, 0)
             assert.ok(logs.some(l => l[0] === 'warn' && String(l[1]).includes('local finality floor')))
+            // R40: the refusal must be operator-visible with a reason, not only
+            // a log line. /events and the event metrics pick this up.
+            const refused = events.find(e => e.name === 'chain-rollback-refused')
+            assert.ok(refused, 'a refused reorg must emit chain-rollback-refused')
+            assert.strictEqual(refused.payload.reason, 'below-local-finality-floor')
+            assert.strictEqual(refused.payload.ancestor, 5)
+            assert.strictEqual(refused.payload.localFinality.height, 7)
+            assert.strictEqual(refused.payload.localFinality.source, 'local-finalized')
+            assert.strictEqual(refused.payload.localFinality.durable, true)
+        } finally {
+            global.consensus.localFinality = prev
+        }
+    })
+
+    await test('R40: a reorg above the floor discards only the recovered tail', async () => {
+        calls.length = 0
+        events.length = 0
+        p2p._rollbackPending = false
+        global.__localProof = []
+        const prev = global.consensus.localFinality
+        // #5 was locally finalized; #6..#8 are a recovery-appended tail.
+        global.consensus.localFinality = () => ({
+            height: 5, hash: 'h5', source: 'local-finalized', durable: true
+        })
+        p2p.sockets = [{
+            node_status: {
+                origin_block: 'origin', head_block: 10, head_block_hash: 'majority-head',
+                headVoteProof: proof(10, 'majority-head', leaderNames.slice(0, 4))
+            }
+        }]
+        try {
+            // Conflict at #7 with parent #6 -> common ancestor #6, above the
+            // finalized floor #5. The recovered tail (#7..#8) may be discarded.
+            p2p.maybeRollback({ height: 7, phash: 'h6', hash: 'majority-7' })
+            await wait(200)
+            assert.ok(events.some(e => e.name === 'chain-rollback'),
+                'a reorg above the finalized floor must proceed')
+            assert.strictEqual(events.some(e => e.name === 'chain-rollback-refused'), false)
+            assert.ok(calls.includes('truncate-blocks:6'),
+                'truncation must stop at the common ancestor #6')
+            assert.ok(!calls.includes('truncate-blocks:5'),
+                'the locally finalized block #5 must never be truncated')
+            assert.ok(calls.some(c => c === 'rebuild:6/6'))
         } finally {
             global.consensus.localFinality = prev
         }

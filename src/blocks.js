@@ -129,13 +129,28 @@ let blocks = {
     },
     appendBlock: (newBlock) => {
         if (!blocks.isOpen) { logr.fatal(blocks.notOpenError); process.exit(1) }
-        if (newBlock._id !== blocks.height+1) { logr.fatal('could not append non-next block: expected ' + (blocks.height+1) + ' got ' + newBlock._id); process.exit(1) }
+        // R39: a retry after a failed state flush finds the block already in the
+        // store. Re-appending it used to call process.exit(1), so a single flush
+        // failure killed the node on its own retry. The block at the current
+        // height is the same block iff the hash matches: then this is an
+        // idempotent no-op. A different hash is a real fork and must be routed to
+        // the divergence path, not swallowed.
+        if (newBlock._id === blocks.height) {
+            let existing = null
+            try { existing = blocks.read(blocks.height) } catch (e) { existing = null }
+            if (existing && existing.hash && newBlock.hash && existing.hash !== newBlock.hash)
+                throw new Error('conflicting block at height ' + newBlock._id + ' in the block store')
+            return false
+        }
+        if (newBlock._id !== blocks.height+1)
+            throw new Error('could not append non-next block: expected ' + (blocks.height+1) + ' got ' + newBlock._id)
         let serializedBlock = BSON.serialize(newBlock)
         let newBlockSize = BigInt(serializedBlock.length)
         fs.writeSync(blocks.fd,serializedBlock)
         blocks.appendIndex(blocks.bsonSize)
         blocks.bsonSize += newBlockSize
         blocks.height++
+        return true
     },
     appendIndex: (pos) => {
         if (!blocks.isOpen) { logr.fatal(blocks.notOpenError); process.exit(1) }

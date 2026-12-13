@@ -99,6 +99,7 @@ function reset() {
     // the next one look amplified (or silent).
     p2p.ffFetchRelayed = new Map()
     p2p.ffBlockRelayed = new Map()
+    p2p.ffProposalHashes = new Map()
     const sender = peer('miner1')
     const otherA = peer('miner2')
     const otherB = peer('miner3')
@@ -166,6 +167,12 @@ function fetchMsg(height, hashes) {
     return { t: 8, s: { n: 'miner2', s: 'sig-f', p: 'pubkey' }, d: { height, hashes } }
 }
 
+// R40: only hashes observed in a signed FORCE_FINALIZE proposal may be
+// forwarded. Seed the observation exactly as the t:7 handler does.
+function observe(height, hashes) {
+    p2p.noteForceFinalizeProposal({ d: { height, hashes } })
+}
+
 console.log('\n--- R26: FF_FETCH / FF_BLOCK relay ---')
 
 test('a hub that cannot serve a fetch relays it to its other sockets', () => {
@@ -173,6 +180,7 @@ test('a hub that cannot serve a fetch relays it to its other sockets', () => {
     // This node holds no candidate: findPossBlockByHash returns null.
     global.consensus.findPossBlockByHash = () => null
     global.consensus.handleForceFinalizeProposal = (m) => handled.push(m)
+    observe(101, ['d035de7e'])
     sender.deliver(fetchMsg(101, ['d035de7e']))
     const relayed = otherA.sent.concat(otherB.sent).filter(m => m.t === 8)
     assert.strictEqual(relayed.length, 2, 'both other sockets must receive the relayed fetch')
@@ -193,6 +201,7 @@ test('a hub that CAN serve a fetch does not relay it', () => {
 test('a duplicate fetch relay is not amplified', () => {
     const { sender, otherA } = reset()
     global.consensus.findPossBlockByHash = () => null
+    observe(101, ['d035de7e'])
     sender.deliver(fetchMsg(101, ['d035de7e']))
     sender.deliver(fetchMsg(101, ['d035de7e']))
     sender.deliver(fetchMsg(101, ['d035de7e']))
@@ -225,6 +234,7 @@ test('a fetch for a height we already passed is not relayed', () => {
     const realLatest = global.chain.getLatestBlock
     global.chain.getLatestBlock = () => ({ _id: 139, hash: 'head' })
     try {
+        observe(140, ['559e66aa'])
         sender.deliver(fetchMsg(139, ['559e66aa']))
         assert.strictEqual(otherA.sent.filter(m => m.t === 8).length, 0, 'not relayed at head')
         assert.strictEqual(otherB.sent.filter(m => m.t === 8).length, 0, 'not relayed at head')
@@ -233,6 +243,55 @@ test('a fetch for a height we already passed is not relayed', () => {
     } finally {
         global.chain.getLatestBlock = realLatest
     }
+})
+
+// ---------------------------------------------------------------------------
+// R40: only hashes observed in a signed FORCE_FINALIZE proposal may be
+// forwarded. The signature covers the whole t:7 message, `d.hashes` included.
+// ---------------------------------------------------------------------------
+
+test('an unproposed hash is never relayed (and never fills the dedupe)', () => {
+    const { sender, otherA, otherB } = reset()
+    global.consensus.findPossBlockByHash = () => null
+    observe(101, ['proposed-hash'])
+    sender.deliver(fetchMsg(101, ['attacker-controlled-string']))
+    assert.strictEqual(otherA.sent.filter(m => m.t === 8).length, 0, 'unproposed hash not relayed')
+    assert.strictEqual(otherB.sent.filter(m => m.t === 8).length, 0, 'unproposed hash not relayed')
+    assert.strictEqual(p2p.ffFetchRelayed.size, 0, 'an unproposed hash must not consume the dedupe map')
+})
+
+test('a mixed request forwards only the proposed hashes', () => {
+    const { sender, otherA } = reset()
+    global.consensus.findPossBlockByHash = () => null
+    observe(101, ['proposed-a', 'proposed-b'])
+    sender.deliver(fetchMsg(101, ['proposed-a', 'attacker-string', 'proposed-b']))
+    const relayed = otherA.sent.filter(m => m.t === 8)
+    assert.strictEqual(relayed.length, 1)
+    assert.deepStrictEqual(relayed[0].d.hashes, ['proposed-a', 'proposed-b'])
+})
+
+test('a request at a height with no observed proposal is dropped', () => {
+    const { sender, otherA, otherB } = reset()
+    global.consensus.findPossBlockByHash = () => null
+    observe(102, ['other-height-hash'])
+    sender.deliver(fetchMsg(101, ['other-height-hash']))
+    assert.strictEqual(otherA.sent.filter(m => m.t === 8).length, 0)
+    assert.strictEqual(otherB.sent.filter(m => m.t === 8).length, 0)
+})
+
+test('a signed proposal observed through the t:7 handler enables the relay', () => {
+    const { sender, otherA } = reset()
+    global.consensus.findPossBlockByHash = () => null
+    // The t:7 handler records the hashes after the signature check.
+    sender.deliver({
+        t: 7,
+        s: { n: 'miner1', s: 'sig-abc', p: 'pubkey' },
+        d: { height: 101, hashes: ['from-proposal'], timestamp: Date.now() }
+    })
+    sender.deliver(fetchMsg(101, ['from-proposal']))
+    const relayed = otherA.sent.filter(m => m.t === 8)
+    assert.strictEqual(relayed.length, 1)
+    assert.deepStrictEqual(relayed[0].d.hashes, ['from-proposal'])
 })
 
 test('an FF_BLOCK below our head is not forwarded', () => {

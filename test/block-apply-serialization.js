@@ -122,7 +122,7 @@ async function main() {
                         }
                     }
                 }
-            return { updateOne: (q, u, o, cb) => { if (cb) cb(null) } }
+            return { updateOne: async () => {} }
         }
     }
     global.eco = { cleanHistory(){}, appendHistory(){}, nextBlock(){} }
@@ -153,6 +153,7 @@ async function main() {
         chain.recentBlocks = [{ _id: 0, hash: 'genesis' }]
         chain.recentTxs = {}
         chain.applyQueue = new SerialQueue()
+        chain.pendingApply = null
         insertFails = !!opts.insertFails
         insertDuplicate = !!opts.insertDuplicate
         existingHash = opts.existingHash || null
@@ -248,6 +249,263 @@ async function main() {
         const r = await apply(block(1))
         assert.ok(r.err instanceof Error, 'a conflicting block must not be resumed')
         assert.strictEqual(flushCalls, 0, 'a fork never reaches the flush')
+    })
+
+    // ---------------------------------------------------------------------------
+    // R39: partial flush, retry, and the durable applied-state marker.
+    // ---------------------------------------------------------------------------
+
+    // A cache stub realistic enough for the journal: captureStagedCache() and the
+    // caller's rollback() must both work, so the test can prove that a retry
+    // resumes the staged write set instead of re-executing the block.
+    function simCache() {
+        return {
+            accounts: { alice: { name: 'alice', balance: 100 } },
+            contents: {}, distributed: {}, proposals: {}, playlists: {}, masterdao: {}, state: {},
+            leaders: {}, leaderChanges: [],
+            copy: { accounts: {} }, changes: [], inserts: [], pendingDerivedOps: [],
+            keyByCollection: (c) => c === 'accounts' ? 'name' : '_id',
+            writeToDisk(rebuild, cb) {
+                flushCalls++
+                if (flushFails) cb(new Error('mongo down'))
+                else cb(null)
+            },
+            clear() { clearCalls++ },
+            rollback() {
+                for (const c in this.copy) {
+                    for (const k in this.copy[c]) this[c][k] = JSON.parse(JSON.stringify(this.copy[c][k]))
+                    this.copy[c] = {}
+                }
+                this.changes = []
+                for (const ins of this.inserts) {
+                    const key = this.keyByCollection(ins.collection)
+                    delete this[ins.collection][ins.document[key]]
+                }
+                this.inserts = []
+                this.leaderChanges = []
+            }
+        }
+    }
+
+    function freshSim() {
+        return { balance: 100, rewards: 0, jail: 0, executes: 0, bookkeeps: 0 }
+    }
+    let sim = freshSim()
+
+    function wireSim() {
+        const leaderHealth = require('../src/leaderHealth')
+        const dao = require('../src/dao')
+        const daoMaster = require('../src/daoMaster')
+        const txHistory = require('../src/txHistory')
+        chain.executeBlockTransactions = (b, revalidate, cb) => {
+            sim.executes++
+            if (!cache.copy.accounts) cache.copy.accounts = {}
+            if (!cache.copy.accounts.alice)
+                cache.copy.accounts.alice = JSON.parse(JSON.stringify(cache.accounts.alice))
+            cache.accounts.alice.balance -= 10
+            cache.changes.push({
+                collection: 'accounts',
+                query: { name: 'alice' },
+                changes: { $inc: { balance: -10 } }
+            })
+            cb(b.txs || [], 0, 0)
+        }
+        eco.appendHistory = () => { sim.rewards += 5 }
+        eco.nextBlock = () => {}
+        eco.cleanHistory = () => {}
+        leaderHealth.processBlock = () => { sim.bookkeeps++; sim.jail += 1 }
+        dao.nextBlock = () => {}
+        daoMaster.nextBlock = () => {}
+        leaderStats.processBlock = () => {}
+        txHistory.processBlock = () => {}
+    }
+
+    function snapshotSim() {
+        return {
+            balance: cache.accounts.alice.balance,
+            rewards: sim.rewards,
+            jail: sim.jail,
+            executes: sim.executes,
+            bookkeeps: sim.bookkeeps,
+            heads: chain.recentBlocks.filter(b => b._id === 1).length
+        }
+    }
+
+    await test('R39: a partial flush + caller rollback + retry applies the block exactly once', async () => {
+        chain.addBlock = realAddBlock
+
+        // Clean reference run.
+        global.cache = simCache()
+        sim = freshSim()
+        wireSim()
+        reset()
+        const clean = await apply(block(1))
+        assert.ok(!clean.err, 'clean apply must succeed: ' + (clean.err && clean.err.message))
+        const cleanState = snapshotSim()
+
+        // Same block with a failed flush, the caller's rollback, then a retry.
+        global.cache = simCache()
+        sim = freshSim()
+        wireSim()
+        reset({ flushFails: true })
+        const b = block(1)
+        const first = await apply(b)
+        assert.ok(first.err instanceof Error, 'the first attempt must report the flush failure')
+        assert.strictEqual(first.err.message, 'mongo down')
+        assert.strictEqual(snapshotSim().executes, 1, 'the first attempt executed the block')
+        // The p2p/consensus error path rolls the cache back after the rejection.
+        global.cache.rollback()
+        assert.strictEqual(global.cache.accounts.alice.balance, 100,
+            'rollback restores the pre-apply balance')
+        assert.ok(chain.pendingApply && chain.pendingApply.staged,
+            'the interrupted apply keeps its staged write set')
+
+        flushFails = false
+        const retry = await apply(b)
+        assert.ok(!retry.err, 'the retry must succeed: ' + (retry.err && retry.err.message))
+        assert.deepStrictEqual(snapshotSim(), cleanState,
+            'the resumed state must equal a clean application (no duplicated effects)')
+        assert.strictEqual(chain.pendingApply, null, 'the journal is cleared on success')
+    })
+
+    await test('R39: a different hash at the pending height is a fork, not a resume', async () => {
+        chain.addBlock = realAddBlock
+        global.cache = simCache()
+        sim = freshSim()
+        wireSim()
+        reset({ flushFails: true })
+        const first = await apply(block(1, 'h1'))
+        assert.ok(first.err, 'the first attempt fails at the flush')
+        const conflicting = await apply(block(1, 'other'))
+        assert.ok(conflicting.err instanceof Error, 'a conflicting block must be refused')
+        assert.ok(/conflicting block/.test(conflicting.err.message), conflicting.err.message)
+        assert.strictEqual(chain.pendingApply, null, 'the conflicting journal is discarded')
+    })
+
+    await test('R39: the durable marker is written only after every data write succeeds', async () => {
+        const realCache = require('../src/cache')
+        const savedDb = global.db
+        const markerWrites = []
+        let delayedAt = 0
+        let settledAt = 0
+        global.db = {
+            collection(name) {
+                if (name === 'accounts') return {
+                    insertOne: async () => {},
+                    replaceOne: async () => { throw new Error('write failed') }
+                }
+                if (name === 'playlists') return {
+                    insertOne: () => new Promise(resolve => setTimeout(() => {
+                        delayedAt = Date.now()
+                        resolve()
+                    }, 40))
+                }
+                if (name === 'state') return {
+                    updateOne: async (q, update) => {
+                        markerWrites.push(update.$set)
+                    }
+                }
+                return {}
+            }
+        }
+        realCache.inserts = [
+            { collection: 'accounts', document: { name: 'a' } },
+            { collection: 'playlists', document: { _id: 'p' } }
+        ]
+        realCache.changes = [{ collection: 'accounts', query: { name: 'b' }, changes: { $set: { x: 1 } } }]
+        realCache.copy = { accounts: { b: { name: 'b' } } }
+        realCache.accounts.b = { name: 'b', x: 1 }
+        realCache.pendingDerivedOps = []
+        let cleared = 0
+        realCache.clear = () => { cleared++ }
+        try {
+            await new Promise(resolve => {
+                realCache.writeToDisk(false, (err) => {
+                    settledAt = Date.now()
+                    assert.ok(err, 'the failed write must be reported')
+                    assert.ok(delayedAt > 0, 'the delayed write must run')
+                    assert.ok(settledAt >= delayedAt,
+                        'the flush must wait for every pending write before reporting')
+                    assert.strictEqual(markerWrites.length, 0,
+                        'the marker must not advance after a failed data write')
+                    assert.strictEqual(cleared, 0, 'the cache must not be cleared on failure')
+                    resolve()
+                }, 7)
+            })
+        } finally {
+            global.db = savedDb
+        }
+    })
+
+    await test('R39: the marker carries the applied height once the writes succeed', async () => {
+        const realCache = require('../src/cache')
+        const savedDb = global.db
+        const markerWrites = []
+        global.db = {
+            collection(name) {
+                if (name === 'accounts') return { insertOne: async () => {} }
+                if (name === 'state') return {
+                    updateOne: async (q, update) => {
+                        markerWrites.push(update.$set)
+                    }
+                }
+                return {}
+            }
+        }
+        realCache.inserts = [{ collection: 'accounts', document: { name: 'z' } }]
+        realCache.changes = []
+        realCache.copy = {}
+        realCache.pendingDerivedOps = []
+        let cleared = 0
+        realCache.clear = () => { cleared++ }
+        try {
+            await new Promise(resolve => {
+                realCache.writeToDisk(false, (err) => {
+                    assert.strictEqual(err, null)
+                    assert.strictEqual(markerWrites.length, 1)
+                    assert.deepStrictEqual(markerWrites[0],
+                        { headBlock: 9, appliedHead: 9, applyVersion: 2 })
+                    assert.strictEqual(cleared, 1, 'a successful flush clears the cache')
+                    resolve()
+                }, 9)
+            })
+        } finally {
+            global.db = savedDb
+        }
+    })
+
+    await test('R39: a slow checkpoint write cannot hold the apply queue', async () => {
+        chain.addBlock = realAddBlock
+        global.cache = simCache()
+        sim = freshSim()
+        wireSim()
+        reset()
+        const leaderHealthStub = require('../src/leaderHealth')
+        const originalPersist = leaderHealthStub.persistCheckpoint
+        let checkpointDone = false
+        leaderHealthStub.persistCheckpoint = () => new Promise(resolve => {
+            setTimeout(() => {
+                checkpointDone = true
+                resolve(true)
+            }, 200)
+        })
+        process.env.PERSIST_CHECKPOINT_WAIT_MS = '30'
+        try {
+            const started = Date.now()
+            const r = await apply(block(1))
+            const elapsed = Date.now() - started
+            assert.ok(!r.err, 'the apply must succeed: ' + (r.err && r.err.message))
+            assert.ok(elapsed < 150,
+                'the apply must not wait for the slow checkpoint, took ' + elapsed + 'ms')
+            assert.strictEqual(checkpointDone, false,
+                'the checkpoint is still in flight when the apply returns')
+            assert.strictEqual(chain.recentBlocks.filter(x => x._id === 1).length, 1)
+            await new Promise(resolve => setTimeout(resolve, 230))
+            assert.strictEqual(checkpointDone, true, 'the delayed checkpoint still completes')
+        } finally {
+            delete process.env.PERSIST_CHECKPOINT_WAIT_MS
+            leaderHealthStub.persistCheckpoint = originalPersist
+        }
     })
 
     await test('ProcessingQueue forwards task errors to its onError handler', async () => {

@@ -30,7 +30,7 @@ const max_batch_blocks = 10000
 // serial apply queue indefinitely. A received block that never finishes its
 // write keeps the whole chain behind it; aborting the operation lets the recovery
 // retry path run. The retry is idempotent (the duplicate insert is resumed below).
-const persistMaxMs = parseInt(process.env.PERSIST_MAX_MS || '30000', 10)
+const persistMaxMs = require('./persistTimeout').persistMaxMs()
 
 class Block {
     constructor(index, phash, timestamp, txs, miner, missedBy, dist, burn, signature, hash, skips) {
@@ -58,6 +58,12 @@ let chain = {
     // concurrently; this queue is the single serialization point for the whole
     // validate → execute → persist → commit path.
     applyQueue: new SerialQueue(),
+    // R39: the block whose apply did not complete (storage or state flush failed).
+    // It carries the phases already done and a copy of the staged cache write set,
+    // so a retry of the SAME block resumes instead of re-executing transactions
+    // and bookkeeping (which would double balances, rewards, streaks and IDs).
+    // A different hash at the same height is a fork and is reported as such.
+    pendingApply: null,
     worker: null,
     workerPending: false,
     // Set by p2p when a recovery batch finishes. A node that just caught up
@@ -279,6 +285,119 @@ let chain = {
             })
         })
     },
+    // R39: snapshot the staged cache write set (the documents that a flush would
+    // write) so it survives the caller's cache.rollback() and can be replayed on
+    // a same-block retry without re-executing the transactions.
+    captureStagedCache: () => {
+        const docs = {}
+        const addDoc = (collection, key) => {
+            if (!collection || key === undefined || !cache[collection]) return
+            if (cache[collection][key] === undefined) return
+            if (!docs[collection]) docs[collection] = {}
+            docs[collection][key] = cloneDeep(cache[collection][key])
+        }
+        for (const collection of Object.keys(cache.copy || {}))
+            for (const key of Object.keys(cache.copy[collection] || {}))
+                addDoc(collection, key)
+        for (const change of (cache.changes || []))
+            addDoc(change.collection, change.query && change.query[cache.keyByCollection(change.collection)])
+        return {
+            changes: cloneDeep(cache.changes || []),
+            inserts: cloneDeep(cache.inserts || []),
+            copy: cloneDeep(cache.copy || {}),
+            docs: docs,
+            leaderChanges: cloneDeep(cache.leaderChanges || []),
+            leaders: cloneDeep(cache.leaders || {})
+        }
+    },
+    restoreStagedCache: (staged) => {
+        if (!staged) return
+        cache.changes = cloneDeep(staged.changes || [])
+        cache.inserts = cloneDeep(staged.inserts || [])
+        cache.copy = cloneDeep(staged.copy || {})
+        cache.leaderChanges = cloneDeep(staged.leaderChanges || [])
+        cache.leaders = cloneDeep(staged.leaders || {})
+        for (const collection of Object.keys(staged.docs || {}))
+            for (const key of Object.keys(staged.docs[collection]))
+                cache[collection][key] = cloneDeep(staged.docs[collection][key])
+        // rollback() deleted the inserted documents; put them back so the retry
+        // flushes the same full write set.
+        for (const insert of (staged.inserts || [])) {
+            const key = cache.keyByCollection(insert.collection)
+            cache[insert.collection][insert.document[key]] = cloneDeep(insert.document)
+        }
+    },
+    clearPendingApply: () => {
+        chain.pendingApply = null
+    },
+    blockConflictError: (height) => {
+        const e = new Error('conflicting block at height ' + height)
+        e.conflict = true
+        return e
+    },
+    // R39: persist the block idempotently. A retry after a failed flush finds the
+    // block already in the BSON store (whose height advanced) or in Mongo (whose
+    // insert succeeded); the same hash is a no-op, a different hash is a fork.
+    // This is the guard that used to `process.exit(1)` inside blocks.appendBlock.
+    persistBlock: async (block) => {
+        if (blocks.isOpen) {
+            if (block._id <= blocks.height) {
+                let existing = null
+                try { existing = blocks.read(block._id) } catch (e) { existing = null }
+                if (!existing)
+                    throw new Error('block store has no block #' + block._id + ' below its height')
+                if (existing.hash && block.hash && existing.hash !== block.hash)
+                    throw chain.blockConflictError(block._id)
+                logr.debug('block #' + block._id + ' already in the BSON store — resuming')
+                return false
+            }
+            if (block._id !== blocks.height + 1)
+                throw new Error('block #' + block._id + ' is not the next block store height #'
+                    + (blocks.height + 1))
+            blocks.appendBlock(block)
+            return true
+        }
+        let existing = await db.collection('blocks').findOne(
+            { _id: block._id }, { projection: { hash: 1 }, maxTimeMS: persistMaxMs })
+        if (existing) {
+            if (existing.hash && block.hash && existing.hash !== block.hash)
+                throw chain.blockConflictError(block._id)
+            logr.debug('block #' + block._id + ' already persisted — resuming')
+            return false
+        }
+        try {
+            await db.collection('blocks').insertOne(block, { maxTimeMS: persistMaxMs })
+            return true
+        } catch (e) {
+            if (e && e.code === 11000) {
+                const again = await db.collection('blocks').findOne(
+                    { _id: block._id }, { projection: { hash: 1 }, maxTimeMS: persistMaxMs })
+                if (again && again.hash && block.hash && again.hash === block.hash)
+                    return false
+                throw chain.blockConflictError(block._id)
+            }
+            throw e
+        }
+    },
+    // R39: startup reconciliation for an apply interrupted after the block was
+    // stored but before the state flush completed. The durable marker
+    // (`state.appliedHead`) is behind the block-store head. A partial flush
+    // cannot be undone by re-executing the block on top of it, so a verified
+    // checkpoint at/below the marker is required: restore it and replay the
+    // canonical blocks up to the store head. Fail closed when no checkpoint is
+    // available rather than risk double-applying balances or rewards.
+    reconcileIncompleteApply: async ({ blockStoreHead, appliedHead, restoreSnapshot, replay }) => {
+        if (!Number.isInteger(appliedHead) || !Number.isInteger(blockStoreHead)
+            || blockStoreHead <= appliedHead)
+            return { action: 'none', head: blockStoreHead }
+        if (typeof restoreSnapshot !== 'function' || typeof replay !== 'function')
+            throw new Error('incomplete apply at #' + blockStoreHead + ' but no checkpoint restore is available')
+        const snapshotHeight = await restoreSnapshot(appliedHead)
+        if (!Number.isInteger(snapshotHeight))
+            throw new Error('no verified state checkpoint at or below #' + appliedHead)
+        await replay(snapshotHeight + 1, blockStoreHead)
+        return { action: 'replayed', from: snapshotHeight, head: blockStoreHead }
+    },
     validateAndAddBlock: (newBlock, revalidate, cb, opts) => {
         // when we receive an outside block and check whether we should add it to our chain or not
         // H2: the whole path mutates shared state (head, cache, tx pool) and is
@@ -298,9 +417,121 @@ let chain = {
                 reject(new Error('node is shutting down'))
                 return
             }
+
+            // R39: resolve a height we already hold BEFORE validation/execution.
+            // The old duplicate check lived inside addBlock, after the block's
+            // transactions and bookkeeping had already run again. recentBlocks
+            // covers the normal duplicate (head/window); BSON covers the store.
+            // For Mongo, a height at/below the head outside the window is
+            // rejected by isValidNewBlock as "not next", so it never executes.
+            const appliedHead = chain.getLatestBlock()
+            if (appliedHead && newBlock._id <= appliedHead._id) {
+                let existing = null
+                for (let i = chain.recentBlocks.length - 1; i >= 0; i--)
+                    if (chain.recentBlocks[i] && chain.recentBlocks[i]._id === newBlock._id) {
+                        existing = chain.recentBlocks[i]
+                        break
+                    }
+                if (!existing && blocks.isOpen && newBlock._id <= blocks.height)
+                    try { existing = blocks.read(newBlock._id) } catch (e) { existing = null }
+                if (existing) {
+                    if (existing.hash && newBlock.hash && existing.hash !== newBlock.hash) {
+                        chain.pendingApply = null
+                        reject(chain.blockConflictError(newBlock._id))
+                        return
+                    }
+                    logr.debug('block #' + newBlock._id + ' already applied — skipping duplicate')
+                    chain.pendingApply = null
+                    resolve(newBlock)
+                    return
+                }
+            }
+
+            // R39: resolve an interrupted apply BEFORE validating/executing again.
+            // The cursor is keyed by height AND hash:
+            //  - same block: resume the storage/flush from the staged write set;
+            //  - different hash: a fork, reported to the existing divergence path;
+            //  - different height: the previous attempt was abandoned, drop it.
+            const previous = chain.pendingApply
+            let resume = false
+            if (previous && previous.height === newBlock._id) {
+                if (previous.hash !== newBlock.hash) {
+                    chain.pendingApply = null
+                    reject(chain.blockConflictError(newBlock._id))
+                    return
+                }
+                resume = true
+            } else if (previous)
+                chain.pendingApply = null
+            if (!resume)
+                chain.pendingApply = {
+                    height: newBlock._id,
+                    hash: newBlock.hash,
+                    executed: false,
+                    bookkept: false,
+                    stored: false,
+                    staged: null
+                }
+            else if (previous.staged) {
+                // The caller may have run cache.rollback() between attempts.
+                // Restore the exact write set that was staged before the failed
+                // flush so the retry writes the real state, not the rolled-back one.
+                chain.restoreStagedCache(previous.staged)
+                previous.staged = null
+            }
+
+            const fail = (err) => {
+                // Invalid block/transactions are not retryable: discard the
+                // partial in-memory effects and the journal.
+                try { cache.rollback() } catch (e) {}
+                chain.pendingApply = null
+                reject(err)
+            }
+
+            const finish = () => {
+                const adding = chain.addBlock(newBlock, function(err) {
+                    // H2: a failed persist used to be reported as success to
+                    // consensus/P2P, which then cleared their buffers and
+                    // believed the block was applied.
+                    if (err) {
+                        // A storage/flush failure is retryable: keep the journal
+                        // (and its staged write set) for the same-block retry.
+                        reject(err)
+                        return
+                    }
+                    // and broadcast to peers (if not replaying)
+                    if (!p2p.recovering)
+                        p2p.broadcastBlock(newBlock)
+
+                    // process notifications and leader stats (non blocking)
+                    notifications.processBlock(newBlock)
+
+                    // emit event to confirm new transactions in the http api
+                    if (!p2p.recovering)
+                        for (let i = 0; i < newBlock.txs.length; i++)
+                            transaction.eventConfirmation.emit(newBlock.txs[i].hash)
+
+                    resolve(newBlock)
+                })
+                // addBlock is async: an exception outside its own try/catch
+                // must not leave this promise pending forever.
+                if (adding && typeof adding.catch === 'function') adding.catch(reject)
+            }
+
+            // Transactions and bookkeeping already ran on the previous attempt:
+            // do not execute them again (balances, rewards, jail, IDs).
+            if (resume && chain.pendingApply.executed) {
+                finish()
+                return
+            }
+            // A previous attempt failed before finishing execution; undo whatever
+            // its partial execution staged, then run the block from a clean cache.
+            if (resume)
+                try { cache.rollback() } catch (e) {}
+
             chain.isValidNewBlock(newBlock, revalidate, false, function(isValid) {
                 if (!isValid) {
-                    reject(new Error('invalid block #' + (newBlock && newBlock._id)))
+                    fail(new Error('invalid block #' + (newBlock && newBlock._id)))
                     return
                 }
 
@@ -309,19 +540,19 @@ let chain = {
                     // if any transaction is wrong, thats a fatal error
                     if (newBlock.txs.length !== validTxs.length) {
                         logr.error('Invalid tx(s) in block')
-                        reject(new Error('Invalid tx(s) in block')); return
+                        fail(new Error('Invalid tx(s) in block')); return
                     }
 
                     // error if distributed or burned computed amounts are different than the reported one
                     let blockDist = newBlock.dist || 0
                     if (blockDist !== distributed) {
                         logr.error('Wrong dist amount', blockDist, distributed)
-                        reject(new Error('Wrong dist amount')); return
+                        fail(new Error('Wrong dist amount')); return
                     }
                     let blockBurn = newBlock.burn || 0
                     if (blockBurn !== burned) {
                         logr.error('Wrong burn amount', blockBurn, burned)
-                        reject(new Error('Wrong burn amount')); return
+                        fail(new Error('Wrong burn amount')); return
                     }
 
                     // add txs to recents
@@ -330,31 +561,8 @@ let chain = {
                     // remove all transactions from this block from our transaction pool
                     transaction.removeFromPool(newBlock.txs)
 
-                    const adding = chain.addBlock(newBlock, function(err) {
-                        // H2: a failed persist used to be reported as success to
-                        // consensus/P2P, which then cleared their buffers and
-                        // believed the block was applied.
-                        if (err) {
-                            reject(err)
-                            return
-                        }
-                        // and broadcast to peers (if not replaying)
-                        if (!p2p.recovering)
-                            p2p.broadcastBlock(newBlock)
-
-                        // process notifications and leader stats (non blocking)
-                        notifications.processBlock(newBlock)
-
-                        // emit event to confirm new transactions in the http api
-                        if (!p2p.recovering)
-                            for (let i = 0; i < newBlock.txs.length; i++)
-                                transaction.eventConfirmation.emit(newBlock.txs[i].hash)
-
-                        resolve(newBlock)
-                    })
-                    // addBlock is async: an exception outside its own try/catch
-                    // must not leave this promise pending forever.
-                    if (adding && typeof adding.catch === 'function') adding.catch(reject)
+                    chain.pendingApply.executed = true
+                    finish()
                 })
             }, opts)
         })).then(
@@ -532,6 +740,12 @@ let chain = {
         }, mineInMs)
     },
     addBlock: async (block, cb) => {
+        // R39: resuming an interrupted apply. The journal is keyed by height AND
+        // hash: the same block resumes without re-running the bookkeeping, a
+        // different block at that height is a fork and is reported as such.
+        const pending = chain.pendingApply
+            && chain.pendingApply.height === block._id
+            && chain.pendingApply.hash === block.hash ? chain.pendingApply : null
         // A block can reach addBlock twice: once when it is finalised locally
         // and again from the P2P recovery query for the same height. Inserting
         // it twice crashed the node with E11000 (an unhandled promise
@@ -553,104 +767,84 @@ let chain = {
             if (existing) {
                 if (existing.hash && block.hash && existing.hash !== block.hash) {
                     logr.error('conflicting block at height ' + block._id + ' — refusing duplicate')
-                    cb(new Error('conflicting block at height ' + block._id)); return
+                    chain.pendingApply = null
+                    cb(chain.blockConflictError(block._id)); return
                 }
                 logr.debug('block #' + block._id + ' already in memory — skipping duplicate')
+                chain.pendingApply = null
                 cb(null, block); return
             }
             // Not in the in-memory window (a very old height): fall through to
             // the DB read below instead of appending a duplicate.
         }
 
-        try {
-            if (blocks.isOpen)
-                blocks.appendBlock(block)
-            else {
-                // Only reached for a normal next block, or the rare duplicate
-                // older than the in-memory window.
-                let existing = null
-                if (head && block._id <= head._id)
-                    existing = await db.collection('blocks').findOne({ _id: block._id }, { projection: { hash: 1 } })
-                if (existing) {
-                    if (existing.hash && block.hash && existing.hash !== block.hash) {
-                        logr.error('conflicting block at height ' + block._id + ' — refusing to insert')
-                        cb(new Error('conflicting block at height ' + block._id)); return
-                    }
-                    logr.debug('block #' + block._id + ' already persisted — skipping duplicate insert')
-                    cb(null, block); return
+        // R39: idempotent block storage. On a retry after a failed flush the
+        // BSON height (or the Mongo document) is already there; persistBlock
+        // verifies the hash instead of calling process.exit / re-inserting.
+        if (!pending || !pending.stored)
+            try {
+                await chain.persistBlock(block)
+                if (pending) pending.stored = true
+            } catch (e) {
+                if (e && e.conflict) {
+                    logr.error(e.message + ' — refusing duplicate insert')
+                    chain.pendingApply = null
+                    cb(e); return
                 }
-                await db.collection('blocks').insertOne(block, { maxTimeMS: persistMaxMs })
-            }
-        } catch (e) {
-            // R37 follow-up: a bounded persist can time out AFTER the block insert
-            // succeeded, while the state flush is what was slow. The retry then
-            // re-inserts the same height; spinning on E11000 would never make
-            // progress. A duplicate at the SAME hash is the block we already
-            // stored, so resume the interrupted flush; a different hash is a fork.
-            if (e && e.code === 11000)
-                try {
-                    const existing = await db.collection('blocks').findOne(
-                        { _id: block._id }, { maxTimeMS: persistMaxMs, projection: { hash: 1 } })
-                    if (existing && existing.hash && block.hash && existing.hash === block.hash)
-                        logr.debug('block #' + block._id + ' already persisted — resuming the interrupted flush')
-                    else {
-                        logr.error('conflicting block at height ' + block._id + ' — refusing duplicate insert')
-                        cb(new Error('conflicting block at height ' + block._id)); return
-                    }
-                } catch (re) {
-                    cb(re); return
-                }
-            else {
-                logr.error('could not persist block #' + block._id + ': ' + e.message)
+                logr.error('could not persist block #' + block._id + ': ' + (e && e.message))
+                if (pending) pending.staged = chain.captureStagedCache()
                 cb(e); return
             }
+
+        // R39: run the derived-state bookkeeping exactly once per block. On a
+        // retry it is already applied in memory, so re-running it would double
+        // rewards, jail streaks and proposal IDs.
+        if (!pending || !pending.bookkept) {
+            // push cached accounts and contents to mongodb
+            chain.cleanMemory()
+
+            // update the config if an update was scheduled (remove stale keys)
+            const freshConfig = require('./config.js').read(block._id)
+            for (const k of Object.keys(config))
+                if (!(k in freshConfig))
+                    delete config[k]
+            Object.assign(config, freshConfig)
+            chain.applyHardforkPostBlock(block._id)
+            eco.appendHistory(block)
+            eco.nextBlock()
+            dao.nextBlock()
+            daoMaster.nextBlock()
+            leaderHealth.processBlock(block, chain.schedule)
+            leaderStats.processBlock(block)
+            txHistory.processBlock(block)
+
+            // if block id is mult of n leaders, reschedule next n blocks
+            if (block._id % config.leaders === 0) {
+                chain.schedule = chain.minerSchedule(block)
+                chain.saveSchedule()
+            }
+            if (pending) pending.bookkept = true
         }
 
-        // push cached accounts and contents to mongodb
-        chain.cleanMemory()
-
-        // update the config if an update was scheduled (remove stale keys)
-        const freshConfig = require('./config.js').read(block._id)
-        for (const k of Object.keys(config))
-            if (!(k in freshConfig))
-                delete config[k]
-        Object.assign(config, freshConfig)
-        chain.applyHardforkPostBlock(block._id)
-        eco.appendHistory(block)
-        eco.nextBlock()
-        dao.nextBlock()
-        daoMaster.nextBlock()
-        leaderHealth.processBlock(block, chain.schedule)
-        leaderStats.processBlock(block)
-        txHistory.processBlock(block)
-
-        // if block id is mult of n leaders, reschedule next n blocks
-        const prevSchedule = chain.schedule
-        const scheduleChanged = block._id % config.leaders === 0
-        if (scheduleChanged) {
-            chain.schedule = chain.minerSchedule(block)
-            chain.saveSchedule()
-        }
-        // H2: wait for the state flush and surface persistence errors. This was
-        // fire-and-forget: a failed Mongo write was only logged by the writer
-        // queue and the caller still got a success callback.
+        // H2/R39: wait for the state flush and surface persistence errors. The
+        // flush writes the durable applied-state marker (state.appliedHead = this
+        // block) only after every data write has succeeded (see cache.js), so a
+        // partial flush can never claim the block is applied.
         //
         // The in-memory head (recentBlocks), miner worker and output MUST only
-        // advance after a successful flush. Otherwise a flush failure leaves the
-        // process mining/serving a head that is not persisted in Mongo, while the
-        // next restart rebuilds from the older persisted state.
+        // advance after a successful flush.
         try {
             await new Promise((resolve, reject) => {
                 cache.writeToDisk(false, (err) => {
                     if (err) reject(err)
                     else resolve()
-                })
+                }, block._id)
             })
         } catch (e) {
             logr.error('could not persist state for block #' + block._id + ': ' + (e.message || e))
-            if (scheduleChanged) chain.schedule = prevSchedule
-            // The block may already be in the block store; the in-memory head is
-            // intentionally NOT advanced so a restart/recovery can reconcile.
+            // Keep the staged write set so the caller's cache.rollback() cannot
+            // lose it; a same-block retry restores it and only re-runs the flush.
+            if (pending) pending.staged = chain.captureStagedCache()
             cb(e)
             return
         }
@@ -662,15 +856,30 @@ let chain = {
         // chain.getLatestBlock() here would still be correct; the explicit pair
         // keeps the checkpoint tied to the state that was just flushed even if
         // the head window is trimmed concurrently. Best-effort: a failed write
-        // only costs a longer replay tail on the next restart. Awaited before
-        // snapshotting so a snapshot at this height captures the matching
-        // checkpoint (including its hash).
-        await leaderHealth.persistCheckpoint(block._id, block.hash).catch(() => {})
+        // only costs a longer replay tail on the next restart.
+        //
+        // R39: the write is bounded (maxTimeMS + wall-clock timeout) and monotone.
+        // Wait only for a SHORT checkpoint window: a slow/pending checkpoint must
+        // not hold the serial apply queue. If it finishes later it is fenced by
+        // its writeSeq, so it cannot overwrite a newer (or rollback-restored)
+        // checkpoint; it may finish after the snapshot, which only costs a longer
+        // jail refold on restore.
+        const checkpointWait = require('./persistTimeout').checkpointWaitMs()
+        const checkpointWrite = leaderHealth.persistCheckpoint(block._id, block.hash)
+            .catch(() => false)
+        await Promise.race([
+            checkpointWrite,
+            new Promise((resolve) => {
+                const timer = setTimeout(() => resolve(false), checkpointWait)
+                if (timer.unref) timer.unref()
+            })
+        ])
         // Bounded snapshot for proof-gated reorgs: a rollback restores this state
         // and replays only the short canonical prefix instead of all of history.
         // Awaited so snapshot creation is serialized with block application and
         // the captured state matches this exact block height.
         await stateSnapshot.maybeSave(block._id)
+        chain.pendingApply = null
         cb(null, block)
     },
     output: (block,rebuilding) => {
@@ -1637,10 +1846,9 @@ let chain = {
         const mongo = require('./mongo')
         const blocksDb = mongo.originalDb ? mongo.originalDb() : db
         if (!blocksDb) return cb(null, null)
-        blocksDb.collection('blocks').findOne({ _id: height }, (e, b) => {
-            if (e) return cb(e)
-            cb(null, b && typeof b.hash === 'string' && b.hash ? b.hash : null)
-        })
+        blocksDb.collection('blocks').findOne({ _id: height }).then(
+            b => cb(null, b && typeof b.hash === 'string' && b.hash ? b.hash : null),
+            e => cb(e))
     },
     // Rebuild the jail/health fold from local blocks.
     //
@@ -1721,10 +1929,8 @@ let chain = {
                 }
                 return fold(range)
             }
-            db.collection('blocks').find({_id: { $gte: from, $lte: stopAt }}).sort({_id: 1}).toArray((e, bs) => {
-                if (e) return cb(e)
-                fold(bs || [])
-            })
+            db.collection('blocks').find({_id: { $gte: from, $lte: stopAt }}).sort({_id: 1}).toArray()
+                .then(bs => fold(bs || []), e => cb(e))
         }
         // No local block lookup is needed when the checkpoint is already unusable.
         if (cpHeight === null || cpHeight < activation - 1 || cpHeight > stopAt || !cpHash)
@@ -1770,11 +1976,10 @@ let chain = {
                 const blocksDb = mongo.originalDb ? mongo.originalDb() : db
                 blocksDb.collection('blocks').find({_id: {$gte: blockNum, $lte: last}}, {
                     sort: {_id: 1}
-                }).toArray((e, loadedBlocks) => {
-                    if (e) throw e
+                }).toArray().then(loadedBlocks => {
                     chain.blocksToRebuild = (loadedBlocks || []).filter(b => b._id <= endHeight)
                     cb(chain.blocksToRebuild.shift())
-                })
+                }, e => { throw e })
                 return
             }
         }
@@ -1876,7 +2081,7 @@ let chain = {
 
                     // next block (bounded by the common ancestor)
                     chain.rebuildState(blockNum+1, endHeight, cb)
-                }, blockToRebuild._id % writeInterval === 0)
+                }, blockToRebuild._id % writeInterval === 0, blockToRebuild._id)
             })
         })
     }

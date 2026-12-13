@@ -28,12 +28,32 @@ const MAX_RELAYED_HASHES = 2048
 // without limit on a long-running node.
 const FF_RELAY_TTL = 20000
 const MAX_FF_RELAYED = 2048
+// R40: a forwarded FF_FETCH may only carry hashes this node has seen in a
+// signature-verified FORCE_FINALIZE proposal at that height. The observation is
+// kept long enough for a round to converge (the FF backoff budget is ~9 s), and
+// bounded so a long-running node cannot accumulate proposal hashes forever.
+const FF_PROPOSAL_TTL = 60000
+const MAX_FF_PROPOSAL_HASHES = 4096
+// R40: relaying somebody else's FF_FETCH gets its own small per-origin-socket
+// budget. One peer cannot turn this node into an amplifier on every link; the
+// budget is counted per forwarded hash, not per frame.
+const FF_FETCH_RELAY_WINDOW = 1000
+const FF_FETCH_RELAY_MAX = parseInt(process.env.P2P_FF_RELAY_RATE_MAX || '8', 10)
 // per-socket throttle for the message types that trigger expensive local work
 // (block revalidation, disk reads, consensus rounds)
 const msg_rate_window = 1000
 const msg_rate_max = parseInt(process.env.P2P_MSG_RATE_MAX || '40', 10)
+// R40: FF relay/control traffic (t:7/t:8/t:9) has its own inbound budget so a
+// relayed FF_FETCH cannot push an honest link's consensus/block budget over the
+// limit. Defaults to the general budget unless overridden.
+const ff_rate_max = parseInt(
+    process.env.P2P_FF_MSG_RATE_MAX || String(msg_rate_max), 10)
 const history_interval = 10000
 const keep_history_for = 20000
+// R39: a Mongo block lookup failure is transient (server unavailable / timeout).
+// It is handled inside the async callback, never thrown; the warning is throttled
+// so a peer hammering QUERY_BLOCK while Mongo is down cannot flood the log.
+const QUERY_BLOCK_ERROR_LOG_MS = 5000
 const p2p_port = process.env.P2P_PORT || default_port
 const p2p_host = process.env.P2P_HOST || '::'
 const WebSocket = require('ws')
@@ -96,6 +116,10 @@ let p2p = {
     // R17: hashes already relayed (bounded LRU-ish set), so a block received
     // from several peers is forwarded at most once.
     relayedBlocks: null,
+    // R40: hashes seen in a signature-verified FORCE_FINALIZE proposal, keyed
+    // "height:hash" -> observed-at. A forwarded FF_FETCH may only carry these;
+    // an arbitrary string from a peer must never be amplified to our peers.
+    ffProposalHashes: null,
     lastDivergenceHeight: null,
     nodeId: null,
     // Highest height for which we hold a candidate block (finalised head or
@@ -329,12 +353,33 @@ let p2p = {
         // no budget attached.
         ws.msgWindow = Date.now()
         ws.msgCount = 0
+        // R40: FF relay/control traffic gets its own counter. A relayed FF_FETCH
+        // must not consume the consensus/block budget of the link it is sent on,
+        // otherwise one peer's requests can get an honest neighbour disconnected
+        // on a link that is otherwise within its normal consensus rate.
+        ws.ffWindow = Date.now()
+        ws.ffCount = 0
         ws.isRateLimited = (t) => {
-            if (t !== MessageType.QUERY_BLOCK && t !== MessageType.NEW_BLOCK
-                && t !== MessageType.BLOCK_CONF_ROUND && t !== MessageType.FORCE_FINALIZE
-                && t !== MessageType.FF_FETCH && t !== MessageType.FF_BLOCK)
-                return false
+            const ff = t === MessageType.FORCE_FINALIZE
+                || t === MessageType.FF_FETCH || t === MessageType.FF_BLOCK
+            const general = t === MessageType.QUERY_BLOCK
+                || t === MessageType.NEW_BLOCK || t === MessageType.BLOCK_CONF_ROUND
+            if (!ff && !general) return false
             const now = Date.now()
+            if (ff) {
+                if (now - ws.ffWindow >= msg_rate_window) {
+                    ws.ffWindow = now
+                    ws.ffCount = 0
+                }
+                ws.ffCount++
+                if (ws.ffCount > ff_rate_max) {
+                    logr.warn('P2P FF message rate limit exceeded (t=' + t + ', count='
+                        + ws.ffCount + '/' + ff_rate_max + ' per ' + msg_rate_window
+                        + 'ms), disconnecting peer')
+                    return true
+                }
+                return false
+            }
             if (now - ws.msgWindow >= msg_rate_window) {
                 ws.msgWindow = now
                 ws.msgCount = 0
@@ -460,11 +505,24 @@ let p2p = {
                     }
                     p2p.sendJSON(ws, {t:MessageType.BLOCK, d:block})
                 } else
-                    db.collection('blocks').findOne({_id: blockId}, function(err, block) {
-                        if (err)
-                            throw err
-                        if (block)
-                            p2p.sendJSON(ws, {t:MessageType.BLOCK, d:block})
+                    db.collection('blocks').findOne({_id: blockId}).then(block => {
+                        if (!block) {
+                            logr.debug('QUERY_BLOCK #' + blockId + ' not found')
+                            return
+                        }
+                        p2p.sendJSON(ws, {t:MessageType.BLOCK, d:block})
+                    }, err => {
+                        // Never throw out of this async path: an uncaught
+                        // exception here can take the node down, while the
+                        // requester's recovery already retries a missing
+                        // QUERY_BLOCK reply. Send nothing and log (throttled).
+                        const now = Date.now()
+                        if (!p2p._queryBlockErrorAt
+                        || now - p2p._queryBlockErrorAt >= QUERY_BLOCK_ERROR_LOG_MS) {
+                            p2p._queryBlockErrorAt = now
+                            logr.warn('QUERY_BLOCK #' + blockId + ' lookup failed: '
+                                + (err.message || err) + ' (not sending a block)')
+                        }
                     })
                 break
 
@@ -590,6 +648,11 @@ let p2p = {
                         logr.warn('Received wrong FF signature from ' + message.s.n)
                         return
                     }
+                    // R40: the signature covers the whole message, including
+                    // `d.hashes`. Remember those hashes as "proposed at this
+                    // height"; an FF_FETCH relay may only carry hashes from this
+                    // set, never an arbitrary string supplied by a peer.
+                    p2p.noteForceFinalizeProposal(message)
                     // R25: record the signature on the RECEIVING socket so
                     // broadcastNotSent() can suppress the echo, exactly as the
                     // BLOCK_CONF_ROUND branch above already does for t:6.
@@ -1216,6 +1279,53 @@ let p2p = {
             return { ok: false, reason: 'body does not match hash' }
         return { ok: true }
     },
+    // R40: remember the hashes of a signature-verified FORCE_FINALIZE proposal.
+    // The signature covers the whole message, `d.hashes` included, so these are
+    // exactly the hashes a real leader proposed for that height. Bounded by a
+    // TTL and a hard cap; a forwarded FF_FETCH may only use this set.
+    noteForceFinalizeProposal: (message) => {
+        const d = message && message.d
+        if (!d || !Number.isInteger(d.height)) return
+        const raw = Array.isArray(d.hashes) ? d.hashes
+            : (typeof d.hash === 'string' ? [d.hash] : [])
+        if (raw.length === 0) return
+        const now = Date.now()
+        if (!p2p.ffProposalHashes) p2p.ffProposalHashes = new Map()
+        const cap = Math.max((config.leaders || 5) * 2, 1)
+        let added = 0
+        for (const h of raw) {
+            if (typeof h !== 'string' || h.length === 0 || h.length > 128) continue
+            p2p.ffProposalHashes.set(d.height + ':' + h, now)
+            if (++added >= cap) break
+        }
+        // Bounded on a long-running node: expire old rounds and evict the oldest
+        // entries once the hard cap is reached.
+        for (const [k, t] of p2p.ffProposalHashes)
+            if (now - t >= FF_PROPOSAL_TTL) p2p.ffProposalHashes.delete(k)
+        while (p2p.ffProposalHashes.size > MAX_FF_PROPOSAL_HASHES)
+            p2p.ffProposalHashes.delete(p2p.ffProposalHashes.keys().next().value)
+    },
+    // R40: hashes we may forward for `height`. These are the hashes observed in
+    // a signed proposal at that height, plus the candidates of the local round
+    // (which are exactly what our own signed proposal listed). A block we merely
+    // hold is NOT enough: if we held it, the direct-serve path would have
+    // answered and no relay would be needed.
+    ffFetchRelayAllowed: (height, now) => {
+        const allowed = new Set()
+        if (p2p.ffProposalHashes) {
+            const prefix = height + ':'
+            for (const [k, t] of p2p.ffProposalHashes)
+                if (k.startsWith(prefix) && now - t < FF_PROPOSAL_TTL)
+                    allowed.add(k.slice(prefix.length))
+        }
+        const props = consensus && consensus.ffProposals
+        if (props && props.height === height) {
+            for (const h of Object.keys(props.proposals || {})) allowed.add(h)
+            for (const h of Object.values(props.respondents || {}))
+                if (typeof h === 'string' && h) allowed.add(h)
+        }
+        return allowed
+    },
     // R26: relay an FF_FETCH to our other sockets when we cannot serve it.
     //
     // In a star topology the requester reaches only the hub, so a request for a
@@ -1223,6 +1333,11 @@ let p2p = {
     // holder answer. Deduped per (height, hash) with a bounded, self-trimming
     // map: a node that already forwarded this request drops the duplicate, so
     // two peers cannot ping-pong it.
+    //
+    // R40: the relay is not a generic amplifier. Only hashes this node has seen
+    // in a signature-verified FORCE_FINALIZE proposal (or in its own round's
+    // candidate set) may be forwarded, and a small per-origin-socket budget
+    // bounds how much any single peer can make us forward.
     relayForceFinalizeFetch: (fromWs, message) => {
         if (!message.d || !Number.isInteger(message.d.height)) return
         // R26: never relay a request for a height we have already passed.
@@ -1238,25 +1353,51 @@ let p2p = {
         // keeps the amplification finite even if a caller ever skips the shape
         // gate: without it a peer could name any height and have us forward it.
         if (message.d.height > chain.getLatestBlock()._id + 2) return
-        const hashes = Array.isArray(message.d.hashes) ? message.d.hashes : [message.d.hash]
-        const fresh = []
+        const height = message.d.height
         const now = Date.now()
+        const hashes = Array.isArray(message.d.hashes) ? message.d.hashes : [message.d.hash]
+        const allowed = p2p.ffFetchRelayAllowed(height, now)
+        if (allowed.size === 0) return
+        if (fromWs) {
+            if (!fromWs.ffRelayWindow || now - fromWs.ffRelayWindow >= FF_FETCH_RELAY_WINDOW) {
+                fromWs.ffRelayWindow = now
+                fromWs.ffRelayCount = 0
+            }
+            if (fromWs.ffRelayCount >= FF_FETCH_RELAY_MAX) {
+                if (!fromWs.ffRelayWarnedAt || now - fromWs.ffRelayWarnedAt >= FF_FETCH_RELAY_WINDOW) {
+                    fromWs.ffRelayWarnedAt = now
+                    logr.warn('FF_FETCH relay budget exceeded by a peer, dropping forwarded request')
+                }
+                return
+            }
+        }
+        const fresh = []
+        let dropped = 0
         if (!p2p.ffFetchRelayed) p2p.ffFetchRelayed = new Map()
         for (const h of hashes) {
             if (typeof h !== 'string') continue
-            const key = message.d.height + ':' + h
+            if (!allowed.has(h)) {
+                dropped++
+                continue
+            }
+            const key = height + ':' + h
             const seenAt = p2p.ffFetchRelayed.get(key)
             if (seenAt && now - seenAt < FF_RELAY_TTL) continue
+            if (fromWs && fromWs.ffRelayCount >= FF_FETCH_RELAY_MAX) break
+            if (fromWs) fromWs.ffRelayCount++
             p2p.ffFetchRelayed.set(key, now)
             fresh.push(h)
         }
+        if (dropped > 0)
+            logr.cons('FF_FETCH relay dropped ' + dropped
+                + ' unproposed hash(es) at ' + height)
         if (fresh.length === 0) return
         // Evict expired entries so the map stays bounded on a long-running node.
         for (const [k, t] of p2p.ffFetchRelayed)
             if (now - t >= FF_RELAY_TTL) p2p.ffFetchRelayed.delete(k)
         while (p2p.ffFetchRelayed.size > MAX_FF_RELAYED)
             p2p.ffFetchRelayed.delete(p2p.ffFetchRelayed.keys().next().value)
-        const out = { t: MessageType.FF_FETCH, d: { height: message.d.height, hashes: fresh } }
+        const out = { t: MessageType.FF_FETCH, d: { height: height, hashes: fresh } }
         for (let s = 0; s < p2p.sockets.length; s++) {
             if (p2p.sockets[s] === fromWs) continue
             p2p.sendJSON(p2p.sockets[s], out)
@@ -1453,14 +1594,47 @@ let p2p = {
         // local head's adaptive schedule/turn state and allowed a peer to be
         // verified against the wrong denominator.
         const configAt = (h) => (typeof config.read === 'function' ? config.read(h) : config)
-        const eligibleAt = (h) => {
+        // R41: resolve one context per height from the SAME shared resolver the
+        // live quorum uses. A null context means the schedule/leader-health/
+        // config for that height cannot be reconstructed; fork choice must fail
+        // closed rather than evaluate a different denominator.
+        const contextCache = new Map()
+        const contextAt = (h) => {
+            if (contextCache.has(h)) return contextCache.get(h)
             const c = configAt(h)
-            if (consensus.eligibleLeadersAt) return consensus.eligibleLeadersAt(h, c) || []
-            return (consensus.eligibleLeaders && consensus.eligibleLeaders(h)) || []
+            let ctx = null
+            if (consensus.eligibilityContextAt)
+                try { ctx = consensus.eligibilityContextAt(h, c) } catch (e) { ctx = null }
+            else if (consensus.eligibleLeadersAt) {
+                let eligible = null
+                try { eligible = consensus.eligibleLeadersAt(h, c) } catch (e) { eligible = null }
+                if (Array.isArray(eligible))
+                    ctx = {
+                        eligible: eligible,
+                        quorum: consensusQuorum.blockQuorum(eligible.length, (c && c.quorumMin) || 3)
+                    }
+            } else if (consensus.eligibleLeaders) {
+                let eligible = null
+                try { eligible = consensus.eligibleLeaders(h) } catch (e) { eligible = null }
+                if (Array.isArray(eligible))
+                    ctx = {
+                        eligible: eligible,
+                        quorum: consensusQuorum.blockQuorum(eligible.length, (c && c.quorumMin) || 3)
+                    }
+            }
+            if (!ctx)
+                logr.warn('CHAIN DIVERGENCE: no reconstructable eligibility context at #' + h
+                    + ' (schedule/leader-health/config) — refusing automatic rollback')
+            contextCache.set(h, ctx)
+            return ctx
         }
-        const quorumAt = (h, eligible) => {
-            const c = configAt(h) || {}
-            return consensusQuorum.blockQuorum(eligible.length, c.quorumMin || 3)
+        const eligibleAt = (h) => {
+            const ctx = contextAt(h)
+            return ctx ? ctx.eligible : null
+        }
+        const quorumAt = (h) => {
+            const ctx = contextAt(h)
+            return ctx ? ctx.quorum : undefined
         }
         const verify = (msg, cb) => consensus.verifySignature(msg, cb)
         const local = {
@@ -1487,7 +1661,13 @@ let p2p = {
         })
         if (ancestor === null) {
             logr.warn('CHAIN DIVERGENCE: proven peer found but no common ancestor within '
-                + maxReorg + ' chain-configured blocks — refusing rollback')
+                + maxReorg + ' chain-configured blocks — refusing rollback'
+                + ' (reason=no-common-ancestor)')
+            events.emit('chain-rollback-refused', 'warn', {
+                reason: 'no-common-ancestor',
+                head: head._id, headHash: head.hash,
+                contestedHeight: conflict.height, maxReorg
+            })
             return
         }
         // Hard safety floor: never truncate a block this node finalized itself
@@ -1496,8 +1676,21 @@ let p2p = {
         // recovery-appended tail, but can never revert a finalized prefix).
         const floor = consensus.localFinality ? consensus.localFinality() : { height: head._id }
         if (!Number.isInteger(floor.height) || ancestor < floor.height) {
-            logr.warn('CHAIN DIVERGENCE: ancestor #' + ancestor + ' is below local finality floor #'
-                + floor.height + ' — refusing rollback')
+            // Operator-visible refusal: the structured event carries WHY, and the
+            // floor's source distinguishes a locally finalized block from the
+            // conservative current-head fallback used until durable finality is
+            // verified on restart.
+            logr.warn('CHAIN DIVERGENCE: ancestor #' + ancestor
+                + ' is below local finality floor #' + floor.height
+                + ' (source=' + (floor.source || 'unknown')
+                + (floor.durable ? ', durable' : '') + ') — refusing rollback'
+                + ' (reason=below-local-finality-floor)')
+            events.emit('chain-rollback-refused', 'warn', {
+                reason: 'below-local-finality-floor',
+                head: head._id, headHash: head.hash,
+                ancestor, contestedHeight: conflict.height,
+                localFinality: floor
+            })
             return
         }
         decision.ancestor = ancestor
@@ -1807,6 +2000,26 @@ let p2p = {
                         p2p.recoverAttempt = 0
                         p2p.recover()
                         return
+                    }
+                    // R39: an interrupted apply at head+1 may hold a different
+                    // block in the store (the previous attempt stored it, the
+                    // state flush failed, and a different candidate now arrives).
+                    // It is not a phash mismatch — the new block does extend our
+                    // head — but it is still a conflict that must go through the
+                    // existing divergence path, not spin in the retry loop.
+                    if (err && err.conflict) {
+                        if (p2p.lastDivergenceHeight !== bid) {
+                            p2p.lastDivergenceHeight = bid
+                            events.emit('chain-divergence', 'error', {
+                                head: head._id, ourHash: head.hash, blockHeight: bid,
+                                localBlockHash: p2p.localHashAt(bid),
+                                blockHash: block.hash, blockPhash: block.phash
+                            })
+                            logr.error('CHAIN DIVERGENCE: interrupted apply at #' + bid
+                                + ' holds a different block; routing to the divergence path')
+                        }
+                        p2p.maybeRollback({ height: bid, phash: block.phash, hash: block.hash })
+                        if (p2p._rollbackPending) return
                     }
                     const phashMismatch = bid === head._id + 1 && block.phash && block.phash !== head.hash
                     if ((phashMismatch || alreadyHave) && p2p.lastDivergenceHeight !== bid) {

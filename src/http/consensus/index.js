@@ -45,6 +45,12 @@ module.exports = {
                 possBlocksCount: consensus.possBlocks ? consensus.possBlocks.length : 0,
                 possBlocks: possBlocks,
                 queueSize: consensus.queue ? consensus.queue.length : 0,
+                // R40: rollback floor plus its provenance. source=head-fallback
+                // means durable finality has not been restored/verified yet;
+                // source=local-finalized with durable=true means the floor was
+                // checked against the canonical block at that height.
+                localFinality: consensus.localFinalityStatus
+                    ? consensus.localFinalityStatus() : null,
                 leaderHealth: leaderHealth.snapshot ? leaderHealth.snapshot(nextHeight) : {},
                 schedule: {
                     blockHeight: latest._id,

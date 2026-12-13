@@ -12,6 +12,36 @@
 //   - handles heartbeat (ENABLE_NODE type 18) wake-up
 
 const events = require('./events')
+const persistTimeout = require('./persistTimeout')
+
+// Bound a Mongo promise with a wall-clock timeout. The underlying operation may
+// still be in flight after the timeout; checkpoint writes are fenced by a
+// monotone sequence in the document, so a late completion cannot overwrite a
+// newer checkpoint (or one restored by a rollback).
+function withTimeout(promise, ms) {
+    return new Promise((resolve, reject) => {
+        let settled = false
+        const timer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            reject(new Error('mongo operation timed out after ' + ms + 'ms'))
+        }, ms)
+        if (timer.unref) timer.unref()
+        Promise.resolve(promise).then(
+            (value) => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
+                resolve(value)
+            },
+            (err) => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
+                reject(err)
+            })
+    })
+}
 
 const leaderHealth = {
     leaders: {},
@@ -261,6 +291,13 @@ const leaderHealth = {
     // marker collection and is safe to copy/swap.
     checkpointCollection: 'jailCheckpoint',
     checkpointId: 0,
+    // R39: checkpoint writes are serialized and carry a monotone sequence. The
+    // sequence is assigned in program order, stored in the document, and checked
+    // on every conditional update, so a timed-out write that completes late can
+    // only match the exact document it read — never a newer one, and never one
+    // restored by a rollback.
+    _checkpointTail: Promise.resolve(),
+    _checkpointSeq: 0,
 
     // Deep-copy helpers so callers/tests cannot mutate the live fold by holding
     // a reference to the persisted object.
@@ -299,6 +336,8 @@ const leaderHealth = {
         if (!doc.leaders || typeof doc.leaders !== 'object' || Array.isArray(doc.leaders))
             return discard('checkpoint #' + height + ' has no leader state')
         leaderHealth.leaders = JSON.parse(JSON.stringify(doc.leaders))
+        if (Number.isInteger(doc.writeSeq) && doc.writeSeq > leaderHealth._checkpointSeq)
+            leaderHealth._checkpointSeq = doc.writeSeq
         return height
     },
 
@@ -308,23 +347,90 @@ const leaderHealth = {
     // rollback is in flight. Best-effort: a write failure must never fail block
     // application — a restart simply replays a longer tail. Refuses to write a
     // hashless checkpoint rather than creating a future legacy document.
+    //
+    // R39: writes are serialized and bounded (maxTimeMS + a wall-clock timeout).
+    // Each write reads the current document, then updates it CONDITIONALLY on the
+    // exact (height, hash, writeSeq) it read. A write that times out but completes
+    // late therefore cannot match a newer checkpoint, nor one restored by a
+    // rollback (markCheckpointRestored bumps writeSeq above every in-flight one).
     persistCheckpoint: (height, hash, database) => {
         const dbRef = database || (typeof db !== 'undefined' ? db : null)
         if (!dbRef || !Number.isInteger(height) || typeof hash !== 'string' || !hash) {
             logr.warn('jail checkpoint not written: height and local block hash are both required')
             return Promise.resolve(false)
         }
-        try {
+        const timeoutMs = persistTimeout.persistMaxMs()
+        const run = async () => {
             const col = dbRef.collection(leaderHealth.checkpointCollection)
-            if (!col) return Promise.resolve(false)
-            return Promise.resolve(col.replaceOne(
-                { _id: leaderHealth.checkpointId },
-                leaderHealth.serialize(height, hash),
-                { upsert: true }
-            )).then(() => true).catch(() => false)
-        } catch (e) {
-            return Promise.resolve(false)
+            if (!col) return false
+            let current = null
+            try {
+                current = await withTimeout(Promise.resolve(
+                    col.findOne({ _id: leaderHealth.checkpointId }, { maxTimeMS: timeoutMs })),
+                timeoutMs)
+            } catch (e) {
+                return false
+            }
+            const currentSeq = current && Number.isInteger(current.writeSeq)
+                ? current.writeSeq : 0
+            const seq = Math.max(leaderHealth._checkpointSeq || 0, currentSeq) + 1
+            leaderHealth._checkpointSeq = seq
+            const doc = leaderHealth.serialize(height, hash)
+            try {
+                if (!current) {
+                    // A late insert racing another writer fails on the duplicate
+                    // _id instead of overwriting it; any error is best-effort.
+                    const inserted = Object.assign({}, doc, { writeSeq: seq })
+                    await withTimeout(Promise.resolve(
+                        col.insertOne(inserted, { maxTimeMS: timeoutMs })), timeoutMs)
+                    return true
+                }
+                const filter = {
+                    _id: leaderHealth.checkpointId,
+                    lastProcessedHeight: current.lastProcessedHeight,
+                    lastProcessedHash: current.lastProcessedHash
+                }
+                if (Number.isInteger(current.writeSeq)) filter.writeSeq = current.writeSeq
+                const res = await withTimeout(Promise.resolve(col.updateOne(
+                    filter,
+                    { $set: {
+                        lastProcessedHeight: doc.lastProcessedHeight,
+                        lastProcessedHash: doc.lastProcessedHash,
+                        leaders: doc.leaders,
+                        writeSeq: seq
+                    } },
+                    { maxTimeMS: timeoutMs })), timeoutMs)
+                // The document changed while this write was in flight (a newer
+                // checkpoint or a rollback restore): leave it untouched.
+                if (res && res.matchedCount === 0) return false
+                return true
+            } catch (e) {
+                return false
+            }
         }
+        // One checkpoint write runs at a time. A timed-out write does not hold
+        // the tail: `run` settles on the wall-clock timeout and the next write
+        // starts; the conditional filter fences the late completion.
+        const result = leaderHealth._checkpointTail.then(run, run).catch(() => false)
+        leaderHealth._checkpointTail = result.then(() => undefined, () => undefined)
+        return result
+    },
+
+    // R39: a rollback/startup replay restored a checkpoint document from a state
+    // snapshot. Bump the sequence so any write issued before the restore (still
+    // in flight) can no longer match and overwrite it.
+    markCheckpointRestored: (database) => {
+        const dbRef = database || (typeof db !== 'undefined' ? db : null)
+        leaderHealth._checkpointSeq = (leaderHealth._checkpointSeq || 0) + 1
+        const seq = leaderHealth._checkpointSeq
+        if (!dbRef) return Promise.resolve(false)
+        const col = dbRef.collection(leaderHealth.checkpointCollection)
+        if (!col || typeof col.updateOne !== 'function') return Promise.resolve(false)
+        const timeoutMs = persistTimeout.persistMaxMs()
+        return withTimeout(Promise.resolve(col.updateOne(
+            { _id: leaderHealth.checkpointId },
+            { $set: { writeSeq: seq } },
+            { maxTimeMS: timeoutMs })), timeoutMs).then(() => true).catch(() => false)
     },
 
     loadCheckpoint: (database) => {
@@ -334,7 +440,12 @@ const leaderHealth = {
             const col = dbRef.collection(leaderHealth.checkpointCollection)
             if (!col || !col.findOne) return Promise.resolve(null)
             return Promise.resolve(col.findOne({ _id: leaderHealth.checkpointId }))
-                .then(doc => doc || null).catch(() => null)
+                .then(doc => {
+                    if (doc && Number.isInteger(doc.writeSeq)
+                    && doc.writeSeq > leaderHealth._checkpointSeq)
+                        leaderHealth._checkpointSeq = doc.writeSeq
+                    return doc || null
+                }).catch(() => null)
         } catch (e) {
             return Promise.resolve(null)
         }

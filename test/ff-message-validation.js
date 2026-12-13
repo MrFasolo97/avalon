@@ -16,6 +16,9 @@ const crypto = require('crypto')
 
 // Keep the per-socket budget small so the flooding case is a handful of frames.
 process.env.P2P_MSG_RATE_MAX = '5'
+// R40: the relay budget is exercised in test/ff-fetch-relay-budget.js. Keep it
+// high here so these cases measure the validation/relay filter only.
+process.env.P2P_FF_RELAY_RATE_MAX = '50'
 
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 global.config = {
@@ -112,6 +115,7 @@ function reset() {
     rounds.length = 0
     p2p.ffFetchRelayed = new Map()
     p2p.ffBlockRelayed = new Map()
+    p2p.ffProposalHashes = new Map()
     const sender = peer('attacker')
     const otherA = peer('peerA')
     const otherB = peer('peerB')
@@ -128,6 +132,11 @@ function relaysToOthers(otherA, otherB, t) {
 
 function fetchMsg(d) {
     return { t: 8, s: { n: 'attacker', s: 'sig', p: 'pubkey' }, d }
+}
+
+// R40: mark hashes as observed in a signed proposal for this height.
+function observe(height, hashes) {
+    p2p.noteForceFinalizeProposal({ d: { height, hashes } })
 }
 
 // A block whose header hash is the hash of its own body and which carries a real
@@ -185,6 +194,7 @@ test('an empty or non-string hash list is rejected', () => {
 
 test('a relevant request is relayed', () => {
     const { otherA, otherB, sender } = reset()
+    observe(headId + 1, ['aa'])
     sender.deliver(fetchMsg({ height: headId + 1, hashes: ['aa'] }))
     assert.strictEqual(relaysToOthers(otherA, otherB, 8), 2, 'one per other socket')
     assert.strictEqual(sender.sent.filter(m => m.t === 8).length, 0, 'never back to the sender')
@@ -194,6 +204,7 @@ test('an oversized hash list is capped before relaying', () => {
     const { otherA, sender } = reset()
     const many = []
     for (let i = 0; i < 500; i++) many.push('h' + i)
+    observe(headId + 1, many)
     sender.deliver(fetchMsg({ height: headId + 1, hashes: many }))
     const relayed = otherA.sent.filter(m => m.t === 8)
     assert.strictEqual(relayed.length, 1)
@@ -271,6 +282,9 @@ console.log('\n--- rate limiting (t:8 and t:9 are now budgeted) ---')
 test('flooding FF_FETCH closes the socket and bounds the outbound relay', () => {
     const { otherA, sender } = reset()
     const cap = 5 // P2P_MSG_RATE_MAX above
+    const hashes = []
+    for (let i = 0; i < cap * 4; i++) hashes.push('h' + i)
+    observe(headId + 1, hashes)
     for (let i = 0; i < cap * 4; i++)
         sender.deliver(fetchMsg({ height: headId + 1, hashes: ['h' + i] }))
     assert.strictEqual(sender.closed, true, 'the flooding socket must be closed')
@@ -289,12 +303,55 @@ test('flooding FF_BLOCK closes the socket', () => {
 test('a throttled frame is not processed at all', () => {
     const { otherA, sender } = reset()
     const cap = 5
-    for (let i = 0; i < cap; i++) sender.deliver(fetchMsg({ height: headId + 1, hashes: ['x' + i] }))
+    const first = ['x0', 'x1', 'x2', 'x3', 'x4']
+    observe(headId + 1, first)
+    for (let i = 0; i < cap; i++) sender.deliver(fetchMsg({ height: headId + 1, hashes: [first[i]] }))
     const before = otherA.sent.filter(m => m.t === 8).length
     // Every further frame is dropped by the limiter before reaching the handler.
     for (let i = 0; i < 20; i++) sender.deliver(fetchMsg({ height: headId + 1, hashes: ['y' + i] }))
     assert.strictEqual(otherA.sent.filter(m => m.t === 8).length, before,
         'no relay may happen after the budget is exhausted')
+})
+
+console.log('\n--- R40: relay filtering and rate-limit isolation ---')
+
+test('unproposed hashes are neither relayed nor added to the dedupe', () => {
+    const { otherA, otherB, sender } = reset()
+    observe(headId + 1, ['proposed'])
+    sender.deliver(fetchMsg({ height: headId + 1, hashes: ['arbitrary'] }))
+    assert.strictEqual(relaysToOthers(otherA, otherB, 8), 0)
+    assert.strictEqual(p2p.ffFetchRelayed.size, 0,
+        'an unproposed hash must not consume the relay dedupe')
+    sender.deliver(fetchMsg({ height: headId + 1, hashes: ['arbitrary', 'proposed'] }))
+    const relayed = otherA.sent.filter(m => m.t === 8)
+    assert.strictEqual(relayed.length, 1)
+    assert.deepStrictEqual(relayed[0].d.hashes, ['proposed'],
+        'only the observed hash may be forwarded')
+})
+
+test('FF relay traffic has a budget separate from consensus/block traffic', () => {
+    const { sender } = reset()
+    const cap = 5
+    // Exhaust the general budget with block/consensus frames.
+    for (let i = 0; i < cap; i++)
+        assert.strictEqual(sender.isRateLimited(4), false, 'general frame ' + i)
+    assert.strictEqual(sender.isRateLimited(4), true, 'general budget exhausted')
+    // The FF counter is untouched and still admits its own budget.
+    for (let i = 0; i < cap; i++)
+        assert.strictEqual(sender.isRateLimited(8), false, 'FF frame ' + i)
+    assert.strictEqual(sender.isRateLimited(8), true, 'FF budget exhausted')
+})
+
+test('a relayed fetch does not consume the destination socket budget', () => {
+    const { otherA, sender } = reset()
+    observe(headId + 1, ['aa'])
+    sender.deliver(fetchMsg({ height: headId + 1, hashes: ['aa'] }))
+    assert.strictEqual(otherA.sent.filter(m => m.t === 8).length, 1)
+    // sendJSON() must never touch the destination's INBOUND counters.
+    assert.strictEqual(otherA.ffCount || 0, 0, 'outbound relay must not touch the peer FF count')
+    assert.strictEqual(otherA.msgCount || 0, 0, 'outbound relay must not touch the peer general count')
+    for (let i = 0; i < 5; i++)
+        assert.strictEqual(otherA.isRateLimited(8), false, 'destination FF budget still fresh')
 })
 
 console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED') + ' (' + passed + ' passed, ' + failed + ' failed)')

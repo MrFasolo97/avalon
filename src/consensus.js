@@ -6,6 +6,16 @@ const consensusQuorum = require('./consensusQuorum')
 const voteState = require('./voteState')
 const leaderHealth = require('./leaderHealth')
 const events = require('./events')
+const persistTimeout = require('./persistTimeout')
+
+// Durable local-finality floor. Deliberately its OWN collection, NOT part of the
+// state-snapshot swap set: a rollback must never replace a higher finalized
+// floor with an older snapshot value. The collection lives in the canonical DB
+// and survives the temp-DB swap; a missing/lost document just falls back to the
+// conservative head floor.
+const FINALITY_COLLECTION = 'consensusFinality'
+const FINALITY_ID = 0
+const finalityDb = () => (typeof db !== 'undefined' && db) ? db : null
 
 // all p2p.sockets referenced here are verified nodes with a node_status
 
@@ -166,76 +176,101 @@ let consensus = {
         // logr.cons('Leaders: ' + actives.join(','))
         return actives
     },
+    // Chain-derived epoch leader set for `h`, shared by the live quorum and the
+    // historical proof verifier (R41).
+    //
+    // F2: the quorum set is based on the chain-derived epoch rotation
+    // (chain.activeLeaderSet(height)), identical on every node, instead of the
+    // local activeLeaders() view, so the denominator cannot differ by a block
+    // between nodes.
+    //
+    // Exception — the genesis transition: the master (`config.masterName`) is
+    // the scheduled leader until `leaders` real candidates exist, and it must
+    // stay eligible or the fresh chain deadlocks at the first epoch after the
+    // miners are voted in (the stale master schedule cannot be regenerated
+    // because the block that would regenerate it is the one being blocked).
+    //
+    // `reconstructable` is false when the epoch set for `h` cannot be derived
+    // (no canonical set and the master transition does not apply). The
+    // historical resolver turns that into an explicit "no context" so fork
+    // choice refuses a rollback rather than evaluating a different denominator.
+    baseLeaderSetAt: (h, c) => {
+        const cfg = c || config
+        const masterStillScheduled = !chain.schedule || !chain.schedule.shuffle
+            || chain.schedule.shuffle.some(s => s && s.name === cfg.masterName)
+        if (!masterStillScheduled && typeof chain.activeLeaderSet === 'function') {
+            let set
+            try { set = chain.activeLeaderSet(h) } catch (e) { set = null }
+            const names = Array.isArray(set)
+                ? set.map(l => l && l.name ? l.name : l) : []
+            if (names.length) return { names: names, reconstructable: true }
+            // Preserve the legacy live fallback to the node-local active view,
+            // but mark it unreconstructable: fork choice must not use a
+            // head-relative set to verify a proof for a different height.
+            return { names: consensus.activeLeaders(), reconstructable: false }
+        }
+        if (masterStillScheduled)
+            return { names: consensus.activeLeaders(), reconstructable: true }
+        return { names: consensus.activeLeaders(), reconstructable: false }
+    },
     // === Layer S/H: quorum-eligible leader set ===
     // Today (quorumEligibility = 'activeLeaders') this is the same as activeLeaders().
     // At H_S it becomes 'lastTurn': a leader is only counted if it has had a scheduled
     // turn in the current epoch and is not jailed. The fallback keeps genesis working.
     eligibleLeaders: (h) => {
-        const active = consensus.activeLeaders()
-        if (config.quorumEligibility !== 'lastTurn') return active
-        // F2: base the quorum set on the chain-derived epoch rotation
-        // (chain.activeLeaderSet(), identical on every node) instead of the local
-        // activeLeaders() view, so the denominator cannot differ by a block
-        // between nodes. That node-local denominator made the quorum threshold
-        // differ across nodes (q=3 vs q=4) and split the network after a total
-        // halt (F2, drills G10/G11).
-        //
-        // Exception — the genesis transition: the master (`config.masterName`) is
-        // the scheduled leader until `leaders` real candidates exist, and it must
-        // stay eligible or the fresh chain deadlocks at the first epoch after the
-        // miners are voted in (the stale master schedule cannot be regenerated
-        // because the block that would regenerate it is the one being blocked).
-        // While the master is still in the epoch shuffle, keep the historical
-        // activeLeaders() behaviour; switch to the deterministic rotation once it
-        // has left.
-        const masterStillScheduled = !chain.schedule || !chain.schedule.shuffle
-            || chain.schedule.shuffle.some(s => s && s.name === config.masterName)
-        let base = active
-        if (!masterStillScheduled && typeof chain.activeLeaderSet === 'function') {
-            const set = chain.activeLeaderSet().map(l => l.name || l)
-            if (set.length) base = set
-        }
-        const eligible = base.filter(name => leaderHealth.isEligible(name, h))
-        // R38: do not let a transient mass absence shrink the denominator below
-        // the quorum floor. Top up with absent-but-not-jailed leaders in a
-        // deterministic order; jailed leaders stay out. With two leaders TRULY
-        // down, E stays at the three live leaders (no top-up), so q=3 and the
-        // chain keeps producing instead of stalling at every epoch boundary.
-        const floor = Number.isInteger(config.quorumMin) && config.quorumMin > 0
-            ? config.quorumMin : 3
-        if (eligible.length > 0 && eligible.length < floor) {
-            const chosen = new Set(eligible)
-            const extras = base
-                .filter(name => !chosen.has(name) && !leaderHealth.isJailed(name, h))
-                .sort()
-            for (const name of extras) {
-                if (eligible.length >= floor) break
-                eligible.push(name)
+        if (config.quorumEligibility !== 'lastTurn') return consensus.activeLeaders()
+        const base = consensus.baseLeaderSetAt(h, config)
+        // R38/R41: one deterministic resolver for the live quorum and the
+        // historical verifier. It filters the base by eligibility, tops up from
+        // the non-jailed remainder when the filter is below quorumMin, and falls
+        // back to the base when nothing is eligible.
+        return consensusQuorum.resolveEligible(base.names, {
+            isEligible: (name) => leaderHealth.isEligible(name, h),
+            isJailed: (name) => leaderHealth.isJailed ? leaderHealth.isJailed(name, h) : false,
+            quorumMin: config.quorumMin
+        })
+    },
+    // Historical resolver used by rollback proof verification. Returns `null`
+    // when the schedule, leader-health or config context for `h` cannot be
+    // reconstructed, so fork choice can fail closed instead of evaluating a
+    // silently different denominator. When the context IS available, the set
+    // and quorum come from the SAME resolver as the live path (R41), including
+    // the R38 top-up and the zero-eligible fallback.
+    eligibilityContextAt: (h, cfgAtHeight) => {
+        let c = cfgAtHeight
+        if (!c && typeof config.read === 'function')
+            try { c = config.read(h) } catch (e) { return null }
+        if (!c) c = config
+        if (!c || !Number.isInteger(c.leaders) || c.leaders <= 0) return null
+        if (typeof leaderHealth === 'undefined' || !leaderHealth
+        || typeof leaderHealth.isEligible !== 'function') return null
+        if (c.quorumEligibility !== 'lastTurn') {
+            let active
+            try { active = consensus.activeLeaders() } catch (e) { return null }
+            const eligible = consensusQuorum.canonicalEligible(active)
+            if (eligible.length === 0) return null
+            return {
+                eligible: eligible,
+                quorum: consensusQuorum.blockQuorum(eligible.length, c.quorumMin)
             }
         }
-        if (eligible.length === 0) return base
-        return eligible
-    },
-    // Canonical eligible set for an arbitrary height, used by rollback proof
-    // verification. Unlike eligibleLeaders() (the live voter view, derived from
-    // the local head's schedule), this resolves the config and leader-health
-    // gates AT `h` and uses the chain-derived leader set for that height. The
-    // consensus path keeps its own head-relative behaviour; fork choice must not
-    // inherit an adaptive denominator from the node that is trying to reorg.
-    eligibleLeadersAt: (h, cfgAtHeight) => {
-        const c = cfgAtHeight || (typeof config.read === 'function' ? config.read(h) : config)
-        const active = consensus.activeLeaders()
-        if (!c || c.quorumEligibility !== 'lastTurn')
-            return consensusQuorum.canonicalEligible(active)
-
-        let base = active
-        if (typeof chain.activeLeaderSet === 'function') {
-            const set = chain.activeLeaderSet(h).map(l => l.name || l)
-            if (set.length) base = set
+        const base = consensus.baseLeaderSetAt(h, c)
+        if (!base.reconstructable) return null
+        const canonicalBase = consensusQuorum.canonicalEligible(base.names)
+        if (canonicalBase.length === 0) return null
+        const eligible = consensusQuorum.resolveEligible(canonicalBase, {
+            isEligible: (name) => leaderHealth.isEligible(name, h),
+            isJailed: (name) => leaderHealth.isJailed ? leaderHealth.isJailed(name, h) : false,
+            quorumMin: c.quorumMin
+        })
+        return {
+            eligible: eligible,
+            quorum: consensusQuorum.blockQuorum(eligible.length, c.quorumMin)
         }
-        const eligible = base.filter(name => leaderHealth.isEligible(name, h))
-        if (!eligible.length) return consensusQuorum.canonicalEligible(base)
-        return consensusQuorum.canonicalEligible(eligible)
+    },
+    eligibleLeadersAt: (h, cfgAtHeight) => {
+        const ctx = consensus.eligibilityContextAt(h, cfgAtHeight)
+        return ctx ? ctx.eligible : null
     },
     // Observes votes and compares the ledger verdict with the production one.
     // Nothing here can refuse, delay or alter a block: read the counters, act
@@ -371,24 +406,173 @@ let consensus = {
     // without a local COMMIT quorum (p2p.addRecursive -> validateAndAddBlock),
     // so the chain head is not always a locally finalized height.
     //
-    // The floor is monotonic in memory. On restart no record exists, so it
-    // falls back to the current head: conservative (never revert a block that
-    // might have been finalized by the previous process) and automatically
-    // advances as new blocks are finalized. It is deliberately NOT reset by
+    // The floor is monotonic in memory. Every locally finalized height is also
+    // written to the `consensusFinality` document (best-effort, monotone) so a
+    // restart can restore it — but ONLY after the stored hash is verified against
+    // the canonical block at that height. Until that verification succeeds,
+    // localFinality() stays on the current-head fallback: conservative (never
+    // revert a block that might have been finalized by the previous process). A
+    // verified floor still lets a proven reorg discard a tail that recovery
+    // appended WITHOUT local finality. Deliberately NOT reset by
     // resetVoteProofs() or rollback cleanup.
     _localFinalizedHeight: null,
     _localFinalizedHash: null,
+    _durableFinality: false,
+    _finalityReason: null,
+    _finalityTail: Promise.resolve(),
     localFinality: () => {
         if (Number.isInteger(consensus._localFinalizedHeight))
-            return { height: consensus._localFinalizedHeight, hash: consensus._localFinalizedHash }
+            return {
+                height: consensus._localFinalizedHeight,
+                hash: consensus._localFinalizedHash,
+                source: 'local-finalized',
+                durable: !!consensus._durableFinality
+            }
         const head = chain.getLatestBlock ? chain.getLatestBlock() : null
-        return { height: head && head._id, hash: head && head.hash }
+        return {
+            height: head && head._id,
+            hash: head && head.hash,
+            source: 'head-fallback',
+            durable: false
+        }
     },
+    // Operator-facing view: the floor plus why it is (not) trusted.
+    localFinalityStatus: () => Object.assign({}, consensus.localFinality(),
+        { reason: consensus._finalityReason }),
+
     recordLocalFinalized: (h, hash) => {
         if (!Number.isInteger(h) || h < 0) return
         if (consensus._localFinalizedHeight !== null && h < consensus._localFinalizedHeight) return
+        // Two different hashes at the same finalized height cannot both carry a
+        // COMMIT quorum. Keep the first one instead of silently replacing it; a
+        // disagreement is a bug/safety event, not a normal advance.
+        if (consensus._localFinalizedHeight === h
+        && consensus._localFinalizedHash && consensus._localFinalizedHash !== hash) {
+            if (typeof logr !== 'undefined' && logr.warn)
+                logr.warn('local finality conflict at #' + h + ': keeping '
+                    + consensus._localFinalizedHash + ', ignoring ' + hash)
+            return
+        }
+        const advanced = consensus._localFinalizedHeight === null
+            || h > consensus._localFinalizedHeight
         consensus._localFinalizedHeight = h
         consensus._localFinalizedHash = hash
+        if (advanced) consensus.persistLocalFinality(h, hash).catch(() => false)
+    },
+
+    // Best-effort durable write. Serialized and conditional on the stored
+    // height, so a slow/older write can never lower the durable floor.
+    persistLocalFinality: (height, hash, database) => {
+        const dbRef = database || finalityDb()
+        if (!dbRef || !Number.isInteger(height) || typeof hash !== 'string' || !hash)
+            return Promise.resolve(false)
+        const timeoutMs = persistTimeout.persistMaxMs()
+        const run = async () => {
+            const col = dbRef.collection(FINALITY_COLLECTION)
+            if (!col) return false
+            let current = null
+            try {
+                current = await persistTimeout.withTimeout(Promise.resolve(
+                    col.findOne({ _id: FINALITY_ID }, { maxTimeMS: timeoutMs })),
+                timeoutMs)
+            } catch (e) {
+                return false
+            }
+            const stored = current && Number.isInteger(current.height)
+                ? current.height : null
+            if (stored !== null && height <= stored) return false
+            const filter = { _id: FINALITY_ID }
+            if (stored !== null) filter.height = stored
+            try {
+                const res = await persistTimeout.withTimeout(Promise.resolve(
+                    col.updateOne(filter, {
+                        $set: { height, hash }
+                    }, { upsert: true, maxTimeMS: timeoutMs })), timeoutMs)
+                // A concurrent newer write changed the document; never retry a
+                // lower height blindly (it could regress the durable floor).
+                if (res && res.matchedCount === 0 && res.upsertedCount !== 1) return false
+                return true
+            } catch (e) {
+                return false
+            }
+        }
+        const result = consensus._finalityTail.then(run, run).catch(() => false)
+        consensus._finalityTail = result.then(() => undefined, () => undefined)
+        return result
+    },
+
+    // Startup: restore the durable floor only after checking it against the
+    // canonical local block. On any doubt, keep the conservative head fallback
+    // and publish a reason for the operator.
+    loadLocalFinality: (database) => {
+        const dbRef = database || finalityDb()
+        const head = chain.getLatestBlock ? chain.getLatestBlock() : null
+        const reject = (reason, detail) => {
+            consensus._durableFinality = false
+            consensus._finalityReason = reason
+            const payload = Object.assign({
+                reason,
+                head: head && head._id,
+                headHash: head && head.hash
+            }, detail || {})
+            if (typeof logr !== 'undefined' && logr.warn)
+                logr.warn('local finality not restored: ' + reason
+                    + ' — rollback floor stays at the conservative head fallback')
+            try { events.emit('local-finality-rejected', 'warn', payload) } catch (e) {}
+            return { verified: false, reason }
+        }
+        if (!dbRef) return Promise.resolve(reject('no-database'))
+        return Promise.resolve().then(async () => {
+            let doc = null
+            try {
+                doc = await persistTimeout.withTimeout(Promise.resolve(
+                    dbRef.collection(FINALITY_COLLECTION).findOne({ _id: FINALITY_ID })),
+                persistTimeout.persistMaxMs())
+            } catch (e) {
+                return reject('finality-read-failed')
+            }
+            const h = doc && doc.height
+            const hash = doc && doc.hash
+            if (!Number.isInteger(h) || h < 0) return reject('no-durable-finality')
+            if (typeof hash !== 'string' || !hash) return reject('durable-hash-missing')
+            if (!head || !Number.isInteger(head._id)) return reject('head-unavailable')
+            if (h > head._id) return reject('above-canonical-head', { storedHeight: h })
+            // Never lower a floor that this process already advanced past.
+            if (consensus._localFinalizedHeight !== null
+            && h < consensus._localFinalizedHeight)
+                return {
+                    verified: true,
+                    height: consensus._localFinalizedHeight,
+                    hash: consensus._localFinalizedHash,
+                    reason: 'in-memory-floor-higher'
+                }
+            const localHash = await new Promise((resolve) => {
+                if (!chain.readBlockHashAt) return resolve(undefined)
+                try {
+                    chain.readBlockHashAt(h, (e, verifiedHash) =>
+                        resolve(e ? undefined : (verifiedHash || null)))
+                } catch (e) { resolve(undefined) }
+            })
+            if (localHash === undefined) return reject('canonical-read-failed', { storedHeight: h })
+            if (localHash !== hash)
+                return reject('canonical-hash-mismatch', {
+                    storedHeight: h, storedHash: hash, localHash
+                })
+            consensus._localFinalizedHeight = h
+            consensus._localFinalizedHash = hash
+            consensus._durableFinality = true
+            consensus._finalityReason = null
+            if (typeof logr !== 'undefined' && logr.info)
+                logr.info('local finality restored from durable state at #' + h
+                    + '#' + String(hash).substr(0, 8)
+                    + ' (head #' + head._id + ')')
+            try {
+                events.emit('local-finality-restored', 'info', {
+                    height: h, hash, head: head._id
+                })
+            } catch (e) {}
+            return { verified: true, height: h, hash, durable: true }
+        })
     },
     qcRememberVote: (h, round, hash, signer, message) => {
         if (!consensus.qc.enabled) return

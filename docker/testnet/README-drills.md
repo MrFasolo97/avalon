@@ -607,6 +607,109 @@ reply is still queued, and the apply counter survives duplicates. The
 orphaned-cursor case fails against the pre-R37 code (`recovering` stays at the
 peer head and no request is emitted).
 
+### R39 — a retried block must not re-apply its transactions or effects
+
+`validateAndAddBlock` executed the block's transactions before `addBlock`, and
+`addBlock` wrote the block, mutated the derived bookkeeping and only then flushed
+the state; there was no atomic boundary across the three. Two shapes crashed or
+double-applied:
+
+- **BSON (`BLOCKS_DIR`)**: `appendBlock` advanced the store height immediately.
+  If the state flush then failed, the in-memory head stayed behind; the retry
+  re-entered `appendBlock` with a height that was already present, and its guard
+  called `process.exit(1)`.
+- **Mongo**: the same-hash duplicate check sat inside `addBlock`, after the
+  transactions and bookkeeping had already run again. `run-parallel` also reports
+  the first error while other writes are still in flight, so a retry could race
+  them.
+
+Fix:
+
+1. Resolve the interrupted apply **before** validating/executing again, keyed by
+   height and hash. A different hash is an explicit conflict (routed to the
+   existing divergence path); the same block resumes from the staged cache write
+   set, which is captured before the caller's `cache.rollback()` can erase it.
+2. `cache.writeToDisk` runs every write with `runSettled` (it reports only when
+   all have settled) and writes the durable marker `state.appliedHead`/`headBlock`
+   **after** the data writes succeed. A failed or partial flush never claims the
+   block.
+3. Block storage is idempotent: a same-height block already in the BSON store or
+   Mongo is a no-op verified by hash; a different hash is a conflict, never
+   `process.exit`.
+4. Derived bookkeeping runs once per block (`pendingApply.bookkept`), and the
+   staged write set is restored on retry, so balances, rewards, jail state and
+   proposal IDs are applied exactly once.
+5. On startup, a block-store head ahead of `state.appliedHead` (an apply
+   interrupted after storage but before the flush) restores a verified state
+   checkpoint at/below the marker and replays the canonical blocks. Without a
+   verified checkpoint it fails closed instead of re-executing on a partial flush.
+
+Regression coverage: `test/block-apply-serialization.js` (partial flush with a
+delayed write, caller rollback and same-block retry compared to a clean apply;
+conflicting hash; marker only after writes) and `test/block-apply-bson-retry.js`
+(real BSON store, restart between attempts, conflicting hash, startup reconcile).
+
+### R40 — an FF_FETCH relay is an amplifier unless it is bounded
+
+The R26 relay forwards an FF_FETCH the hub cannot serve, so a sibling can answer.
+It accepted any hash list the peer supplied and deduped on those strings, so a
+peer sending just under its per-socket limit made the hub forward a fresh hash
+on every link; each relayed FF_FETCH then counted against the receiving link's
+40 msg/s budget together with normal consensus traffic, which could close an
+honest link.
+
+Fix, three sides:
+
+1. A forwarded request may only carry hashes observed in a signature-verified
+   `FORCE_FINALIZE` proposal for that height. The t:7 signature covers the whole
+   message, `d.hashes` included; unproposed hashes are dropped before the relay
+   dedupe, so they cannot fill it either.
+2. Relaying somebody else's request has a small per-origin-socket budget
+   (`P2P_FF_RELAY_RATE_MAX`, default 8 hashes/s), independent of the inbound
+   per-socket limit.
+3. FF relay/control traffic (t:7/t:8/t:9) has its own inbound per-socket budget
+   (`P2P_FF_MSG_RATE_MAX`, default = `P2P_MSG_RATE_MAX`). Relayed FF_FETCH frames
+   no longer consume the consensus/block budget of the link they arrive on.
+
+Regression coverage: `test/ff-fetch-relay-budget.js` (per-origin budget, second
+origin, window reset, destination counters untouched), plus new cases in
+`test/force-finalize-relay.js` and `test/ff-message-validation.js` (unproposed
+hashes are not relayed or deduped, mixed requests forward only proposed hashes,
+and the FF/general budgets are isolated).
+
+### R41 — live and rollback-proof eligibility must be the same set
+
+The live path (R38) filters the epoch leader set by last-turn eligibility and
+tops it up to `quorumMin` from the non-jailed remainder. `eligibleLeadersAt()`,
+used to verify rollback vote proofs, filtered the base without that top-up: a
+COMMIT certificate accepted by live consensus could contain a signer the
+historical resolver did not recognise. Fork choice then failed to recognise the
+node's own head proof and could adopt a peer proof against a different
+denominator. When the schedule/leader-health/config for the proof height was
+unavailable, the old code silently fell back to a non-height-accurate set.
+
+Fix:
+
+1. `consensusQuorum.resolveEligible()` is the single deterministic resolver:
+   canonicalize the base, filter by eligibility, top up to `quorumMin` from the
+   non-jailed remainder in canonical order, and fall back to the base when
+   nothing is eligible.
+2. `consensus.baseLeaderSetAt()` is the single chain-derived epoch set, and both
+   `eligibleLeaders()` (live) and `eligibilityContextAt()` (historical) use it
+   plus `resolveEligible()`, so the signer set and quorum are identical by
+   construction.
+3. `eligibilityContextAt()` returns `null` when the config/schedule/leader-health
+   context for that height cannot be reconstructed; `p2p.maybeRollback()` logs
+   it and `divergence.evaluate()` refuses a missing local context or skips a
+   missing peer context instead of using a different denominator. The live
+   zero-eligible fallback to the base set is preserved.
+
+Regression coverage: `test/eligibility-live-history.js` — top-up below
+`quorumMin`, mixed/duplicated/unsorted base, jailed leader, zero eligible, the
+13,325,000 last-turn gate, epoch-boundary resolution, missing-context refusal,
+and a partition/rejoin at an epoch boundary where both sides must accept the
+same certificate.
+
 ## Drill results (run 2026-12-04 — v2.4.0 + liveness fixes, 14/14 PASS)
 
 Run on a dedicated 12-core / 22 GB host (Docker Engine, WSL2). The previous

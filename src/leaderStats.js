@@ -125,21 +125,20 @@ let indexer = {
             let updatedLeader = updates[a]
             ops.push((cb) => db.collection('leaders').updateOne({_id: updatedLeader },{
                 $set: indexer.leaders[updatedLeader]
-            },{ upsert: true },() => cb(null,true)))
+            },{ upsert: true }).then(() => cb(null,true), () => cb(null,true)))
         }
         return ops
     },
     loadIndex: () => {
         return new Promise((rs,rj) => {
             if (process.env.LEADER_STATS !== '1') return rs()
-            db.collection('leaders').find({},{}).toArray((e,leaders) => {
-                if (e) return rj(e)
+            db.collection('leaders').find({},{}).toArray().then(leaders => {
                 if (leaders) for (let i = 0; i < leaders.length; i++) {
                     indexer.leaders[leaders[i]._id] = leaders[i]
                     delete indexer.leaders[leaders[i]._id]._id
                 }
                 rs()
-            })
+            }, rj)
         })
     }
 }

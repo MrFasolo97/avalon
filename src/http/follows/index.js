@@ -14,7 +14,7 @@ module.exports = {
                 res.sendStatus(500)
                 return
             }
-            db.collection('accounts').findOne({ name: req.params.name }, function (err, account) {
+            db.collection('accounts').findOne({ name: req.params.name }).then(account => {
                 if (!account) res.sendStatus(404)
                 else
                     if (account.follows)
@@ -22,7 +22,7 @@ module.exports = {
                     else
                         res.send([])
 
-            })
+            }, () => res.sendStatus(404))
         })
     }
 }

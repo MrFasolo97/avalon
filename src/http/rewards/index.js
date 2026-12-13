@@ -24,18 +24,15 @@ module.exports = {
                         'votes.claimed': { $exists: false }
                     }
                 }, { $group: { _id: 0, total: { $sum: {$floor: '$votes.claimable' } } } }
-            ]).toArray(function (err, result) {
-                if (err) {
-                    console.log(err)
-                    res.sendStatus(500)
+            ]).toArray().then(result => {
+                if (!result[0] || !result[0].total) {
+                    res.send({ total: 0 })
                     return
-                } else {
-                    if (!result[0] || !result[0].total) {
-                        res.send({ total: 0 })
-                        return
-                    }
-                    res.send({ total: Math.round(1000 * result[0].total) / 1000 })
                 }
+                res.send({ total: Math.round(1000 * result[0].total) / 1000 })
+            }, err => {
+                console.log(err)
+                res.sendStatus(500)
             })
         })
 
@@ -63,18 +60,15 @@ module.exports = {
                         'votes.claimed': { $exists: false }
                     }
                 }, { $group: { _id: 0, total: { $sum: {$floor: '$votes.claimable' } } } }
-            ]).toArray(function (err, result) {
-                if (err) {
-                    console.log(err)
-                    res.sendStatus(500)
+            ]).toArray().then(result => {
+                if (!result[0] || !result[0].total) {
+                    res.send({ total: 0 })
                     return
-                } else {
-                    if (!result[0] || !result[0].total) {
-                        res.send({ total: 0 })
-                        return
-                    }
-                    res.send({ total: Math.round(1000 * result[0].total) / 1000 })
                 }
+                res.send({ total: Math.round(1000 * result[0].total) / 1000 })
+            }, err => {
+                console.log(err)
+                res.sendStatus(500)
             })
         })
         
@@ -92,14 +86,14 @@ module.exports = {
                 res.sendStatus(500)
                 return
             }
-            db.collection('accounts').findOne({name: req.params.name}, function (err, account) {
+            db.collection('accounts').findOne({name: req.params.name}).then(account => {
                 if (!account)
                     return res.status(404).send({error: 'account not found'})
                 else if (!account.claimedReward)
                     return res.send({total: 0})
                 else
                     return res.send({total: account.claimedReward})
-            })
+            }, () => res.status(404).send({error: 'account not found'}))
         })
     }
 }

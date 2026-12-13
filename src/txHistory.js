@@ -25,7 +25,7 @@ let txHistory = {
         let ops = []
         for (let i = 0; i < txHistory.indexQueue.length; i++) {
             let newTx = txHistory.indexQueue[i]
-            ops.push((cb) => db.collection('txs').insertOne(newTx,cb))
+            ops.push((cb) => db.collection('txs').insertOne(newTx).then(r => cb(null, r), cb))
         }
         txHistory.indexQueue = []
         return ops

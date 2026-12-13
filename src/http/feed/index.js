@@ -10,19 +10,17 @@ module.exports = {
          * @apiSuccess {Array} contents List of root contents authored followed accounts
          */
         app.get('/feed/:username', (req, res) => {
-            db.collection('accounts').findOne({ name: req.params.username }, function (err, account) {
+            db.collection('accounts').findOne({ name: req.params.username }).then(account => {
                 if (!account || !account.follows)
                     res.send([])
                 else
-                    db.collection('contents').find({
+                    return db.collection('contents').find({
                         $and: [
                             { author: { $in: account.follows } },
                             { pa: null }
                         ]
-                    }, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                        res.send(contents)
-                    })
-            })
+                    }, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => res.send(contents), () => res.send([]))
+            }, () => res.send([]))
         })
 
         /**
@@ -42,22 +40,20 @@ module.exports = {
                     { author: req.params.author },
                     { link: req.params.link }
                 ]
-            }, function (err, content) {
-                db.collection('accounts').findOne({ name: req.params.username }, function (err, account) {
-                    if (!account.follows)
+            }).then(content => {
+                return db.collection('accounts').findOne({ name: req.params.username }).then(account => {
+                    if (!account || !account.follows)
                         res.send([])
                     else
-                        db.collection('contents').find({
+                        return db.collection('contents').find({
                             $and: [
                                 { author: { $in: account.follows } },
                                 { pa: null },
                                 { ts: { $lte: content.ts } }
                             ]
-                        }, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                            res.send(contents)
-                        })
-                })
-            })
+                        }, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => res.send(contents), () => res.send([]))
+                }, () => res.send([]))
+            }, () => res.send([]))
         })
 
         // get feed by tag with limit by certain author
@@ -164,11 +160,11 @@ module.exports = {
                 return res.status(400).send({error: 'invalid tsrange'})
 
             if (authors.includes('all') && !tags.includes('all')) 
-                db.collection('accounts').findOne({ name: req.params.username }, function (err, account) {
-                    if (!account.follows)
+                db.collection('accounts').findOne({ name: req.params.username }).then(account => {
+                    if (!account || !account.follows)
                         res.send([])
                     else 
-                        db.collection('contents').find({
+                        return db.collection('contents').find({
                             $and: [
                                 { author: { $in: account.follows } },
                                 { author: { $nin : authors_ex } },
@@ -192,17 +188,15 @@ module.exports = {
                                 { ts: { $gte: tsfrom } },
                                 { ts: { $lte: tsto } },
                             ]
-                        }, { sort: {ts:-1}, limit: limit}).toArray(function (err, contents) {
-                            res.send(contents)
-                        })
+                        }, { sort: {ts:-1}, limit: limit}).toArray().then(contents => res.send(contents), () => res.send([]))
                     
                 })
             else if (!authors.includes('all') && !tags.includes('all')) 
-                db.collection('accounts').findOne({ name: req.params.username }, function (err, account) {
-                    if (!account.follows)
+                db.collection('accounts').findOne({ name: req.params.username }).then(account => {
+                    if (!account || !account.follows)
                         res.send([])
                     else 
-                        db.collection('contents').find({
+                        return db.collection('contents').find({
                             $and: [
                                 { author: { $in: account.follows } },
                                 { author: { $in : authors_in } },
@@ -227,16 +221,14 @@ module.exports = {
                                 { ts: { $gte: tsfrom } },
                                 { ts: { $lte: tsto } },
                             ]
-                        }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                            res.send(contents)
-                        })
-                })
+                        }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
+                }, () => res.send([]))
             else if (authors.includes('all') && tags.includes('all')) 
-                db.collection('accounts').findOne({ name: req.params.username }, function (err, account) {
-                    if (!account.follows)
+                db.collection('accounts').findOne({ name: req.params.username }).then(account => {
+                    if (!account || !account.follows)
                         res.send([])
                     else 
-                        db.collection('contents').find({
+                        return db.collection('contents').find({
                             $and: [
                                 { author: { $in: account.follows } },
                                 { author: { $nin : authors_ex } },
@@ -246,17 +238,15 @@ module.exports = {
                                 { ts: { $gte: tsfrom } },
                                 { ts: { $lte: tsto } },
                             ]
-                        }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                            res.send(contents)
-                        })
-                })
+                        }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
+                }, () => res.send([]))
 
             else if (!authors.includes('all')  && tags.includes('all')) 
-                db.collection('accounts').findOne({ name: req.params.username }, function (err, account) {
-                    if (!account.follows)
+                db.collection('accounts').findOne({ name: req.params.username }).then(account => {
+                    if (!account || !account.follows)
                         res.send([])
                     else 
-                        db.collection('contents').find({
+                        return db.collection('contents').find({
                             $and: [
                                 { author: { $in : authors_in } },
                                 { author: { $nin : authors_ex } },
@@ -266,10 +256,8 @@ module.exports = {
                                 { ts: { $gte: tsfrom } },
                                 { ts: { $lte: tsto } },
                             ]
-                        }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                            res.send(contents)
-                        })
-                })
+                        }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
+                }, () => res.send([]))
         })
     }
 }

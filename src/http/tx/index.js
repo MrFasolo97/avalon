@@ -17,26 +17,25 @@ module.exports = {
          */
         app.get('/tx/:txhash',(req,res) => {
             if (process.env.TX_HISTORY === '1')
-                db.collection('txs').findOne({ _id: req.params.txhash },(e,tx) => {
+                db.collection('txs').findOne({ _id: req.params.txhash }).then(tx => {
                     if (!tx)
                         res.status(404).send({error: 'transaction not found'})
                     else {
                         delete tx._id
                         res.send(tx)
                     }
-                })
+                }, () => res.status(404).send({error: 'transaction not found'}))
             else
-                db.collection('blocks').findOne({ 'txs.hash': req.params.txhash }, { projection: { txs: { $elemMatch: { hash: req.params.txhash}}}},(error,tx) => {
-                    if (error) {
-                        logr.error('transaction query failed', error)
-                        res.status(500).send({error: 'query failed'})
-                    }
-                    else if (tx && tx.txs) {
+                db.collection('blocks').findOne({ 'txs.hash': req.params.txhash }, { projection: { txs: { $elemMatch: { hash: req.params.txhash}}}}).then(tx => {
+                    if (tx && tx.txs) {
                         let result = tx.txs[0]
                         result.includedInBlock = tx._id
                         res.send(result)
                     } else
                         res.status(404).send({error: 'transaction not found'})
+                }, error => {
+                    logr.error('transaction query failed', error)
+                    res.status(500).send({error: 'query failed'})
                 })
         })
     }

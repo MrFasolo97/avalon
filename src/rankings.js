@@ -34,8 +34,7 @@ let rankings = {
         if (!isEnabled || chain.getLatestBlock()._id < chain.restoredBlocks) return
         for (const key in rankings.types) {
             let minTs = new Date().getTime() - rankings.types[key].halfLife*expireFactor
-            db.collection('contents').find({pa: null, ts: {'$gt': minTs}}, {sort: {ts: -1}, limit: MAX_RANKINGS}).toArray(function(err, contents) {
-                if (err) { logr.error('Rankings generate failed', err); return }
+            db.collection('contents').find({pa: null, ts: {'$gt': minTs}}, {sort: {ts: -1}, limit: MAX_RANKINGS}).toArray().then(contents => {
                 for (let i = 0; i < contents.length; i++) {
                     contents[i].score = 0
                     contents[i].ups = 0
@@ -55,7 +54,7 @@ let rankings = {
                     return b.score - a.score
                 })
                 rankings.contents[key] = contents
-            })
+            }, err => logr.error('Rankings generate failed', err))
         }
         
     },

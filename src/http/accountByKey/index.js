@@ -13,8 +13,8 @@ module.exports = {
          */
         app.get('/accountByKey/:pub', (req,res) => {
             let ops = [
-                (cb) => db.collection('accounts').find({pub: req.params.pub}).toArray(cb),
-                (cb) => db.collection('accounts').find({'keys.pub': req.params.pub}).toArray(cb)
+                (cb) => db.collection('accounts').find({pub: req.params.pub}).toArray().then(r => cb(null, r), cb),
+                (cb) => db.collection('accounts').find({'keys.pub': req.params.pub}).toArray().then(r => cb(null, r), cb)
             ]
             parallel(ops,(errors,results) => {
                 if (errors)

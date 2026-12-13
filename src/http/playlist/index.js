@@ -16,12 +16,12 @@ module.exports = {
         app.get('/playlist/:author/:link', (req,res) => {
             if (!req.params.author || !req.params.link)
                 return res.status(400).send({error: 'author and link is required'})
-            db.collection('playlists').findOne({_id: req.params.author+'/'+req.params.link}, (e,p) => {
+            db.collection('playlists').findOne({_id: req.params.author+'/'+req.params.link}).then(p => {
                 if (!p)
                     return res.status(404).send({error: 'playlist does not exist'})
                 else
                     return res.send(p)
-            })
+            }, () => res.status(404).send({error: 'playlist does not exist'}))
         })
     }
 }

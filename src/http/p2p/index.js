@@ -18,9 +18,7 @@ module.exports = {
          * @apiSuccess {Object[]} contents List of new p2p contents
          */
         app.get('/p2p', (req, res) => {
-            db.collection('contents').find({$and: [{pa: null }, {$or: [{'json.files.ipfs': {$ne: null}},{'json.files.btfs': {$ne: null}}, {'json.files.sia': { $ne: null}}]}]}, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                res.send(contents)
-            })
+            db.collection('contents').find({$and: [{pa: null }, {$or: [{'json.files.ipfs': {$ne: null}},{'json.files.btfs': {$ne: null}}, {'json.files.sia': { $ne: null}}]}]}, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => res.send(contents), () => res.send([]))
         })
 
         /**
@@ -39,21 +37,19 @@ module.exports = {
                     { author: req.params.author },
                     { link: req.params.link }
                 ]
-            }, function (err, content) {
+            }).then(content => {
                 if (!content) {
                     res.sendStatus(404)
                     return
                 }
-                db.collection('contents').find({
+                return db.collection('contents').find({
                     $and: [
                         { pa: null },
                         {$or: [{'json.files.ipfs': {$ne: null}},{'json.files.btfs': {$ne: null}}, {'json.files.sia': { $ne: null}}]},
                         { ts: { $lte: content.ts } }
                     ]
-                }, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                    res.send(contents)
-                })
-            })
+                }, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => res.send(contents), () => res.send([]))
+            }, () => res.sendStatus(404))
         })
 
         // get new contents with filter by author, tag, limit, tsrange
@@ -177,9 +173,7 @@ module.exports = {
                         { ts: { $gte: tsfrom } },
                         { ts: { $lte: tsto } }
                     ]
-                }, { sort: {ts:-1}, limit: limit}).toArray(function (err, contents) {
-                    res.send(contents)
-                })
+                }, { sort: {ts:-1}, limit: limit}).toArray().then(contents => res.send(contents), () => res.send([]))
             else if (!authors.includes('all') && !tags.includes('all')) 
                 db.collection('contents').find({
                     $and: [
@@ -206,9 +200,7 @@ module.exports = {
                         { ts: { $gte: tsfrom } },
                         { ts: { $lte: tsto } }
                     ]
-                }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                    res.send(contents)
-                })
+                }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
             else if (authors.includes('all') && tags.includes('all')) 
                 db.collection('contents').find({
                     $and: [
@@ -220,9 +212,7 @@ module.exports = {
                         { ts: { $gte: tsfrom } },
                         { ts: { $lte: tsto } }
                     ]
-                }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                    res.send(contents)
-                })
+                }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
             else if (!authors.includes('all')  && tags.includes('all')) 
                 db.collection('contents').find({
                     $and: [
@@ -235,9 +225,7 @@ module.exports = {
                         { ts: { $gte: tsfrom } },
                         { ts: { $lte: tsto } }
                     ]
-                }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                    res.send(contents)
-                })
+                }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
         })
     }
 }

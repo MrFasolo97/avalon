@@ -31,8 +31,7 @@ module.exports = {
         app.get('/leader/:account',(req,res) => {
             if (!req.params.account)
                 res.status(404).send({error: 'account is required'})
-            db.collection('accounts').findOne({name: req.params.account}, (e,acc) => {
-                if (e) { logr.error('leader query failed', e); return res.status(500).send({error: 'query failed'}) }
+            db.collection('accounts').findOne({name: req.params.account}).then(acc => {
                 if (!acc) return res.status(404).send({error: 'account does not exist'})
                 if (!leaderStats.leaders[acc.name] || (!acc.pub_leader && !leaderStats.leaders[acc.name].last))
                     return res.status(404).send({error: 'account does not have any leader-related activities'})
@@ -55,6 +54,9 @@ module.exports = {
                     jailUntil: lh && lh.jail ? lh.jail.untilBlock : -1,
                     jailLevel: lh && lh.jail ? lh.jail.level : 0
                 })
+            }, e => {
+                logr.error('leader query failed', e)
+                res.status(500).send({error: 'query failed'})
             })
         })
     }

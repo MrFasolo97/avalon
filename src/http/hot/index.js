@@ -118,7 +118,7 @@ module.exports = {
                             { ts: {'$gt': minTs} }
                         ]
                     },
-                    {sort: {ts: -1}, limit: 5000}).toArray(function(err, contents) {
+                    {sort: {ts: -1}, limit: 5000}).toArray().then(contents => {
                     for (let i = 0; i < contents.length; i++) {
                         contents[i].score = 0
                         contents[i].ups = 0
@@ -136,7 +136,7 @@ module.exports = {
                         return b.score - a.score
                     })
                     res.send(contents.slice(0, limit))
-                })
+                }, () => res.send([]))
             else 
                 db.collection('contents').find(
                     {
@@ -161,7 +161,7 @@ module.exports = {
                             { ts: {'$gt': minTs} }
                         ]
                     },
-                    {sort: {ts: -1}, limit: 5000}).toArray(function(err, contents) {
+                    {sort: {ts: -1}, limit: 5000}).toArray().then(contents => {
                     for (let i = 0; i < contents.length; i++) {
                         contents[i].score = 0
                         contents[i].ups = 0
@@ -180,7 +180,7 @@ module.exports = {
                     })
                     //rankings.contents['hot'] = contents
                     res.send(contents.slice(0, limit))
-                })
+                }, () => res.send([]))
         })
     }
 }

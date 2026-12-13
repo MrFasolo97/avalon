@@ -16,10 +16,10 @@ module.exports = {
                 return
             }
             let user = req.params.name.toLowerCase()
-            db.collection('accounts').findOne({ name: user }, function (err, account) {
+            db.collection('accounts').findOne({ name: user }).then(account => {
                 if (account) res.send('Not Available')
                 else res.send(String(eco.accountPrice(user)))
-            })
+            }, () => res.send(String(eco.accountPrice(user))))
         })
     }
 }

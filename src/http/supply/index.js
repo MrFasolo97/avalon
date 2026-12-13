@@ -13,8 +13,8 @@ module.exports = {
          */
         app.get('/supply', (req, res) => {
             let executions = [
-                (cb) => db.collection('accounts').aggregate([{ $group: { _id: 0, total: { $sum: '$balance' } } }]).toArray((e, r) => cb(e, r)),
-                (cb) => db.collection('contents').aggregate([{ $unwind: '$votes' }, { $match: { 'votes.claimed': { $exists: false } } }, { $group: { _id: 0, total: { $sum: '$votes.claimable' } } }]).toArray((e, r) => cb(e, r))
+                (cb) => db.collection('accounts').aggregate([{ $group: { _id: 0, total: { $sum: '$balance' } } }]).toArray().then(r => cb(null, r), cb),
+                (cb) => db.collection('contents').aggregate([{ $unwind: '$votes' }, { $match: { 'votes.claimed': { $exists: false } } }, { $group: { _id: 0, total: { $sum: '$votes.claimable' } } }]).toArray().then(r => cb(null, r), cb)
             ]
 
             parallel(executions, (e, r) => {

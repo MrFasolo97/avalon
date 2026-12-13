@@ -15,7 +15,7 @@ notifications = {
         let threshold = block.timestamp - config.notifPurge * config.notifPurgeAfter * config.blockTime
         db.collection('notifications').deleteMany({
             ts: {$lt: threshold}
-        })
+        }).catch(err => logr.error('Notification purge failed', err))
     },
     processTx: (tx, ts) => {
         let notif = {}
@@ -27,9 +27,8 @@ notifications = {
                 tx: tx,
                 ts: ts
             }
-            db.collection('notifications').insertOne(notif, function(err) {
-                if (err) logr.error('Notification insert failed', err)
-            })
+            db.collection('notifications').insertOne(notif)
+                .catch(err => logr.error('Notification insert failed', err))
             break
 
         case TransactionType.TRANSFER:
@@ -38,9 +37,8 @@ notifications = {
                 tx: tx,
                 ts: ts
             }
-            db.collection('notifications').insertOne(notif, function(err) {
-                if (err) logr.error('Notification transfer insert failed', err)
-            })
+            db.collection('notifications').insertOne(notif)
+                .catch(err => logr.error('Notification transfer insert failed', err))
             break
 
         case TransactionType.COMMENT:
@@ -56,9 +54,8 @@ notifications = {
                     ts: ts
                 }
                 delete notif.tx.data.json
-                db.collection('notifications').insertOne(notif, function(err) {
-                    if (err) logr.error('Notification insert failed', err)
-                })
+                db.collection('notifications').insertOne(notif)
+                    .catch(err => logr.error('Notification insert failed', err))
             }
         
             /** Find mentions */
@@ -79,9 +76,8 @@ notifications = {
                                         ts: ts
                                     }
                                     delete mNotif.tx.data.json
-                                    db.collection('notifications').insertOne(mNotif, function(err2) {
-                                        if (err2) logr.error('Notification mention insert failed', err2)
-                                    })
+                                    db.collection('notifications').insertOne(mNotif)
+                                        .catch(err2 => logr.error('Notification mention insert failed', err2))
                                 }
                             })
                             mentions++
@@ -100,9 +96,8 @@ notifications = {
                 tx: tx,
                 ts: ts
             }
-            db.collection('notifications').insertOne(notif, function(err) {
-                if (err) logr.error('Notification vote insert failed', err)
-            })
+            db.collection('notifications').insertOne(notif)
+                .catch(err => logr.error('Notification vote insert failed', err))
             break
         
         default:

@@ -48,11 +48,7 @@ module.exports = {
             if (req.params.key === 'leaders')
                 aggregation.push(matching)
 
-            db.collection('accounts').aggregate(aggregation).toArray((e,r) => {
-                if (e) {
-                    logr.error('rank query failed', e)
-                    return res.status(500).send({error: 'query failed'})
-                }
+            db.collection('accounts').aggregate(aggregation).toArray().then(r => {
                 if (req.params.key !== 'leaders')
                     return res.send(r)
                 else {
@@ -69,6 +65,9 @@ module.exports = {
                     }
                     res.send(r)
                 }
+            }, e => {
+                logr.error('rank query failed', e)
+                res.status(500).send({error: 'query failed'})
             })
         })
     }

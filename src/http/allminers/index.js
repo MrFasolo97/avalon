@@ -17,10 +17,8 @@ module.exports = {
             db.collection('accounts').find({ node_appr: { $gt: 0 } }, {
                 sort: { node_appr: -1 },
                 limit
-            }).toArray(function (err, accounts) {
-                if (err) return res.status(500).send({ error: 'failed to fetch miners' })
-                db.collection('leaders').find({ voters: { $gt: 0 } },{}).toArray((err,leaders) => {
-                    if (err) return res.status(500).send({ error: 'failed to fetch leader stats' })
+            }).toArray().then(accounts => {
+                return db.collection('leaders').find({ voters: { $gt: 0 } },{}).toArray().then(leaders => {
                     let leaderObj = {}
                     for (let i = 0; i < leaders.length; i++)
                         leaderObj[leaders[i]._id] = leaders[i]
@@ -43,8 +41,8 @@ module.exports = {
                         }
                     }
                     res.send(accounts)
-                })
-            })
+                }, () => res.status(500).send({ error: 'failed to fetch leader stats' }))
+            }, () => res.status(500).send({ error: 'failed to fetch miners' }))
         })
     }
 }

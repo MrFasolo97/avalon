@@ -53,7 +53,7 @@ module.exports = {
             db.collection('contents').findOne({
                 author: req.params.author,
                 link: req.params.link
-            }, function (err, post) {
+            }).then(post => {
                 if (!post) {
                     res.sendStatus(404)
                     return
@@ -87,20 +87,19 @@ module.exports = {
                         db.collection('contents').find({
                             pa: job.node.author,
                             pp: job.node.link
-                        }, { limit: CONTENT_QUERY_LIMIT }).toArray(function (err, comments) {
+                        }, { limit: CONTENT_QUERY_LIMIT }).toArray().then(comments => comments, () => []).then(comments => {
                             inFlight--
-                            if (!err) {
+                            for (let y = 0; y < comments.length; y++) {
+                                if (stored >= MAX_COMMENT_RESULTS) break
+                                stored++
+                                post.comments[comments[y].author + '/' + comments[y].link] = comments[y]
+                            }
+                            if (job.depth + 1 <= MAX_COMMENT_DEPTH)
                                 for (let y = 0; y < comments.length; y++) {
                                     if (stored >= MAX_COMMENT_RESULTS) break
-                                    stored++
-                                    post.comments[comments[y].author + '/' + comments[y].link] = comments[y]
+                                    queue.push({ node: comments[y], depth: job.depth + 1 })
                                 }
-                                if (job.depth + 1 <= MAX_COMMENT_DEPTH)
-                                    for (let y = 0; y < comments.length; y++) {
-                                        if (stored >= MAX_COMMENT_RESULTS) break
-                                        queue.push({ node: comments[y], depth: job.depth + 1 })
-                                    }
-                            }
+
                             if (inFlight === 0 && (queue.length === 0 || budget <= 0 || stored >= MAX_COMMENT_RESULTS))
                                 return finish()
                             pump()
@@ -110,7 +109,7 @@ module.exports = {
                         finish()
                 }
                 pump()
-            })
+            }, () => res.sendStatus(404))
         })
 
         // get content by tag with limit by certain author
@@ -237,9 +236,7 @@ module.exports = {
                         { ts: { $gte: tsfrom } },
                         { ts: { $lte: tsto } }
                     ]
-                }, { sort: {ts:-1}, limit: limit}).toArray(function (err, contents) {
-                    res.send(contents)
-                })
+                }, { sort: {ts:-1}, limit: limit}).toArray().then(contents => res.send(contents), () => res.send([]))
             else if (!authors.includes('all') && !tags.includes('all')) 
                 db.collection('contents').find({
                     $and: [
@@ -264,9 +261,7 @@ module.exports = {
                         { ts: { $gte: tsfrom } },
                         { ts: { $lte: tsto } }
                     ]
-                }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                    res.send(contents)
-                })
+                }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
             else if (authors.includes('all') && tags.includes('all')) 
                 db.collection('contents').find({
                     $and: [
@@ -276,9 +271,7 @@ module.exports = {
                         { ts: { $gte: tsfrom } },
                         { ts: { $lte: tsto } }
                     ]
-                }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                    res.send(contents)
-                })
+                }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
             else if (!authors.includes('all')  && tags.includes('all')) 
                 db.collection('contents').find({
                     $and: [
@@ -289,9 +282,7 @@ module.exports = {
                         { ts: { $gte: tsfrom } },
                         { ts: { $lte: tsto } }
                     ]
-                }, { sort: {ts:-1}, limit: limit }).toArray(function (err, contents) {
-                    res.send(contents)
-                })
+                }, { sort: {ts:-1}, limit: limit }).toArray().then(contents => res.send(contents), () => res.send([]))
         })
     }
 }

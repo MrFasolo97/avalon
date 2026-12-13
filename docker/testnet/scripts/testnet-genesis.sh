@@ -11,10 +11,15 @@ DB_NAME="${DB_NAME:-avalon}"
 cd /avalon
 node -e "
 const MongoClient = require('mongodb').MongoClient;
-MongoClient.connect('${DB_URL}', {useNewUrlParser:true, useUnifiedTopology:true}, (e,c) => {
-    if (e) { console.log('MongoDB connection:', e.message); process.exit(0); }
-    c.db('${DB_NAME}').dropDatabase().then(() => { console.log('Dropped ${DB_NAME}'); c.close(); process.exit(0); });
-});
+(async () => {
+    let c;
+    try { c = await MongoClient.connect('${DB_URL}'); }
+    catch (e) { console.log('MongoDB connection:', e.message); process.exit(0); }
+    await c.db('${DB_NAME}').dropDatabase();
+    console.log('Dropped ${DB_NAME}');
+    await c.close();
+    process.exit(0);
+})().catch(e => { console.log('MongoDB connection:', e.message); process.exit(0); });
 " 2>&1 || true
 
 rm -rf /avalon/genesis/* /avalon/blocks/* 2>/dev/null || true

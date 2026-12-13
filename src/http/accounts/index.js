@@ -15,7 +15,7 @@ module.exports = {
                 return
             }
             let names = req.params.names.split(',', 100)
-            db.collection('accounts').find({ name: { $in: names } }).toArray(function (err, accounts) {
+            db.collection('accounts').find({ name: { $in: names } }).toArray().then(accounts => {
                 if (!accounts) res.sendStatus(404)
                 else {
                     for (let i = 0; i < accounts.length; i++) {
@@ -26,7 +26,7 @@ module.exports = {
                     }
                     res.send(accounts)
                 }
-            })
+            }, () => res.sendStatus(404))
         })
     }
 }

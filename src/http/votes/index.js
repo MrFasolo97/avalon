@@ -28,8 +28,7 @@ module.exports = {
             if (lastTs > 0)
                 query['$and'].push({ ts: { $lt: lastTs } })
 
-            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                if (err) { logr.error('Votes query failed', err); return res.status(500).send({error: 'query failed'}) }
+            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => {
                 let votes = []
                 for (let i = 0; i < contents.length; i++) 
                     for (let y = 0; y < contents[i].votes.length; y++) 
@@ -45,6 +44,9 @@ module.exports = {
                                 burn: contents[i].votes[y].burn
                             })
                 res.send(votes)
+            }, err => {
+                logr.error('Votes query failed', err)
+                res.status(500).send({error: 'query failed'})
             })
         })
         // adding back this one for compatibility purpose
@@ -60,8 +62,7 @@ module.exports = {
             if (lastTs > 0)
                 query['$and'].push({ ts: { $lt: lastTs } })
 
-            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                if (err) { logr.error('Votes query failed', err); return res.status(500).send({error: 'query failed'}) }
+            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => {
                 let votes = []
                 for (let i = 0; i < contents.length; i++) 
                     for (let y = 0; y < contents[i].votes.length; y++) 
@@ -77,6 +78,9 @@ module.exports = {
                                 burn: contents[i].votes[y].burn
                             })
                 res.send(votes)
+            }, err => {
+                logr.error('Votes query failed', err)
+                res.status(500).send({error: 'query failed'})
             })
         })
 
@@ -113,8 +117,7 @@ module.exports = {
             if (lastTs > 0)
                 query['$and'].push({ ts: { $lt: lastTs } })
 
-            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                if (err) { logr.error('Votes query failed', err); return res.status(500).send({error: 'query failed'}) }
+            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => {
                 let votes = []
                 for (let i = 0; i < contents.length; i++) 
                     for (let y = 0; y < contents[i].votes.length; y++) 
@@ -130,6 +133,9 @@ module.exports = {
                                 burn: contents[i].votes[y].burn
                             })
                 res.send(votes)
+            }, err => {
+                logr.error('Votes query failed', err)
+                res.status(500).send({error: 'query failed'})
             })
         })
 
@@ -167,8 +173,7 @@ module.exports = {
             let lastTs = parseInt(req.params.lastTs)
             if (lastTs > 0)
                 query['$and'].push({ ts: { $lt: lastTs } })
-            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                if (err) { logr.error('Votes query failed', err); return res.status(500).send({error: 'query failed'}) }
+            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => {
                 let votes = []
                 for (let i = 0; i < contents.length; i++) 
                     for (let y = 0; y < contents[i].votes.length; y++) 
@@ -184,6 +189,9 @@ module.exports = {
                                 burn: contents[i].votes[y].burn
                             })
                 res.send(votes)
+            }, err => {
+                logr.error('Votes query failed', err)
+                res.status(500).send({error: 'query failed'})
             })
         })
 
@@ -220,8 +228,7 @@ module.exports = {
             let lastTs = parseInt(req.params.lastTs)
             if (lastTs > 0)
                 query['$and'].push({ ts: { $lt: lastTs } })
-            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                if (err) { logr.error('Votes query failed', err); return res.status(500).send({error: 'query failed'}) }
+            db.collection('contents').find(query, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => {
                 let votes = []
                 for (let i = 0; i < contents.length; i++) 
                     for (let y = 0; y < contents[i].votes.length; y++) 
@@ -237,6 +244,9 @@ module.exports = {
                                 burn: contents[i].votes[y].burn
                             })
                 res.send(votes)
+            }, err => {
+                logr.error('Votes query failed', err)
+                res.status(500).send({error: 'query failed'})
             })
         })
     }

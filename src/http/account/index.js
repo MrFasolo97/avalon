@@ -29,10 +29,10 @@ module.exports = {
                 res.sendStatus(404)
                 return
             }
-            db.collection('accounts').findOne({ name: req.params.name }, function (err, account) {
+            db.collection('accounts').findOne({ name: req.params.name }).then(account => {
                 if (!account) res.sendStatus(404)
                 else res.send(account)
-            })
+            }, () => res.sendStatus(404))
         })
     }
 }

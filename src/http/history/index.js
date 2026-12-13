@@ -39,13 +39,13 @@ module.exports = {
                 if (!isNaN(skip) && skip > 0)
                     filter.skip = skip
         
-                db.collection('txs').find(query, filter).sort({includedInBlock: -1, ts: -1}).toArray(function(err, txs) {
-                    if (err || !txs)
+                db.collection('txs').find(query, filter).sort({includedInBlock: -1, ts: -1}).toArray().then(txs => {
+                    if (!txs)
                         return res.status(500).send({error: 'failed to query account history'})
                     for (let t = 0; t < txs.length; t++)
                         delete txs[t]._id
                     res.send(txs)
-                })
+                }, () => res.status(500).send({error: 'failed to query account history'}))
                 return
             }
 
@@ -71,8 +71,8 @@ module.exports = {
             if (!isNaN(skip) && skip > 0)
                 filter.skip = skip
     
-            db.collection('blocks').find(query, filter).toArray(function(err, blocks) {
-                if (err || !blocks)
+            db.collection('blocks').find(query, filter).toArray().then(blocks => {
+                if (!blocks)
                     return res.status(500).send({error: 'failed to query blocks for account history'})
                 for (let b = 0; b < blocks.length; b++) {
                     let newTxs = []
@@ -86,7 +86,7 @@ module.exports = {
                     blocks[b].txs = newTxs
                 }
                 res.send(blocks)
-            })
+            }, () => res.status(500).send({error: 'failed to query blocks for account history'}))
         })
     }
 }

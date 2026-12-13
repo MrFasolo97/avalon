@@ -10,9 +10,11 @@ module.exports = {
         app.get('/blog/:username', (req, res) => {
             let username = req.params.username
 
-            db.collection('contents').find({ pa: null, author: username }, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                if (err) { logr.error('blog query failed', err); return res.status(500).send({error: 'query failed'}) }
+            db.collection('contents').find({ pa: null, author: username }, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => {
                 res.send(contents)
+            }, err => {
+                logr.error('blog query failed', err)
+                res.status(500).send({error: 'query failed'})
             })
         })
 
@@ -61,9 +63,11 @@ module.exports = {
                 ts = -1
             else if (filterMap['sortBy'] === 'asc') 
                 ts = 1
-            db.collection('contents').find({ pa: null, author: username }, { sort: { ts: ts }, limit: limit }).toArray(function (err, contents) {
-                if (err) { logr.error('blog filter query failed', err); return res.status(500).send({error: 'query failed'}) }
+            db.collection('contents').find({ pa: null, author: username }, { sort: { ts: ts }, limit: limit }).toArray().then(contents => {
                 res.send(contents)
+            }, err => {
+                logr.error('blog filter query failed', err)
+                res.status(500).send({error: 'query failed'})
             })
         })
 
@@ -84,23 +88,25 @@ module.exports = {
                     { author: req.params.author },
                     { link: req.params.link }
                 ]
-            }, function (err, content) {
-                if (err || !content) {
+            }).then(content => {
+                if (!content) {
                     res.send([])
                     return
                 }
                 let username = req.params.username
-                db.collection('contents').find({
+                return db.collection('contents').find({
                     $and: [
                         { pa: null },
                         { author: username },
                         { ts: { $lte: content.ts } }
                     ]
-                }, { sort: { ts: -1 }, limit: 50 }).toArray(function (err, contents) {
-                    if (err) { logr.error('blog continued query failed', err); return res.status(500).send({error: 'query failed'}) }
+                }, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => {
                     res.send(contents)
+                }, err => {
+                    logr.error('blog continued query failed', err)
+                    res.status(500).send({error: 'query failed'})
                 })
-            })
+            }, () => res.send([]))
         })
     }
 }

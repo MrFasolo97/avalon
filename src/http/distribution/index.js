@@ -17,13 +17,13 @@ module.exports = {
                 ops.push((cb) => db.collection('accounts').aggregate([
                     {$match: {balance: {$gte: Math.pow(10,i), $lt: Math.pow(10,i+1)}}},
                     {$group: {_id: i, sum: {$sum: '$balance'}, count: {$sum: 1}}}
-                ]).toArray((e,r) => cb(e,r[0])))
+                ]).toArray().then(r => cb(null, r[0]), cb))
 
             // >=1,000,000 DTUBE
             ops.push((cb) => db.collection('accounts').aggregate([
                 {$match: {balance: {$gte: Math.pow(10,8)}}},
                 {$group: {_id: 8, sum: {$sum: '$balance'}, count: {$sum: 1}}}
-            ]).toArray((e,r) => cb(e,r[0])))
+            ]).toArray().then(r => cb(null, r[0]), cb))
 
             parallel(ops,(errors,results) => {
                 if (errors)

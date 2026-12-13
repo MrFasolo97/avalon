@@ -35,13 +35,15 @@ module.exports = {
                 }
                 return res.send(block)
             }
-            db.collection('blocks').findOne({ _id: blockNumber }, function (err, block) {
-                if (err) { logr.error('block query failed', err); return res.status(500).send({error: 'query failed'}) }
+            db.collection('blocks').findOne({ _id: blockNumber }).then(block => {
                 if (!block) {
                     res.sendStatus(404)
                     return
                 }
                 res.send(block)
+            }, err => {
+                logr.error('block query failed', err)
+                res.status(500).send({error: 'query failed'})
             })
         })
     }

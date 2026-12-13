@@ -14,10 +14,10 @@ module.exports = {
                 res.sendStatus(500)
                 return
             }
-            db.collection('distributed').find({ name: req.params.name }, { sort: { ts: -1 }, limit: 200 }).toArray(function (err, distributions) {
+            db.collection('distributed').find({ name: req.params.name }, { sort: { ts: -1 }, limit: 200 }).toArray().then(distributions => {
                 if (!distributions) res.sendStatus(404)
                 else res.send(distributions)
-            })
+            }, () => res.sendStatus(404))
         })
     }
 }

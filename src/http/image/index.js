@@ -70,8 +70,7 @@ module.exports = {
             }
 
             // If not look for image url and fetch
-            db.collection('accounts').findOne({ name: req.params.name }, function (err, account) {
-                if (err) return res.status(400).send({error: 'could not retrieve account info'})
+            db.collection('accounts').findOne({ name: req.params.name }).then(account => {
                 if (!account) return res.status(404).send({error: 'username does not exist'})
                 // todo return default avatar if no avatar url in metadata
                 let isDefault = false
@@ -99,7 +98,7 @@ module.exports = {
                         imageCacheBytes += JSON.stringify(entry).length
                     }
                 })
-            })
+            }, () => res.status(400).send({error: 'could not retrieve account info'}))
         })
 
         /**
@@ -119,8 +118,7 @@ module.exports = {
                 imageCache.cover[req.params.name].t = new Date().getTime()
                 return imageResponse(res,Buffer.from(imageCache.cover[req.params.name].d))
             }
-            db.collection('accounts').findOne({ name: req.params.name }, function (err, account) {
-                if (err) return res.status(400).send({error: 'could not retrieve account info'})
+            db.collection('accounts').findOne({ name: req.params.name }).then(account => {
                 if (!account) return res.status(404).send({error: 'username does not exist'})
                 if (!account.json || !account.json.profile || !account.json.profile.cover_image)
                     return res.status(404).send({error: 'cover image url not available'})
@@ -135,7 +133,7 @@ module.exports = {
                         imageCacheBytes += JSON.stringify(entry).length
                     }
                 })
-            })
+            }, () => res.status(400).send({error: 'could not retrieve account info'}))
         })
 
         app.get('/image/cachesize',(req,res) => {

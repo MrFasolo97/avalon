@@ -1,12 +1,18 @@
 # MongoDB Node.js driver migration: 4.17.2 → 7.10.0
 
-Status: **Phase 1 applied** — every direct driver call now uses the promise API,
-but the dependency is still `mongodb@4.17.2`. The driver 7 swap (Stage 2) is
-**not** applied. See §8 for the exact state and remaining validation.
+Status: **Phase 2 applied** — `mongodb@7.10.0` installed; every direct driver
+call uses the promise API; the remaining v4 callback/removed-option sites in
+`scripts/*`, `docker/scripts/restartMining.js` and `src/http/count` are
+converted. The critical `mongodb` advisory is cleared (0 critical; 5 moderate,
+3 low remain). Real-Mongo smoke against MongoDB 6.0.2 and 64/64 unit suites
+pass. See §8 for the exact state and the remaining release actions (tag/drills).
 
 ## 1. Why this migration
 
-`npm audit --omit=dev` on `new_net` reports 9 findings:
+`npm audit --omit=dev` on the pre-migration tree reported 9 findings. The
+Stage 2 swap removes the critical finding: the current tree has **8 findings
+(5 moderate, 3 low, 0 critical/high)**. The table below is the pre-migration
+baseline.
 
 | Severity | Package | Fix |
 |---|---|---|
@@ -188,61 +194,62 @@ The Stage 1 promise conversion is compatible with v4, so it does not need to
 be reverted for a driver rollback. Keep the previous image tag until the drill
 matrix is green.
 
-## 8. Phase 1 progress (applied)
+## 8. Phase 2 progress (applied)
 
-The direct driver surface has been converted to the promise API while keeping
-`mongodb@4.17.2`; v4 supports both forms, so this is behaviour-preserving and
-does not require the driver swap yet.
+The driver swap is applied on top of the Phase-1 promise conversion:
 
-- **Core runtime:** `mongo.init` uses `await MongoClient.connect(...)` with the
-  retry/backoff, `db.admin().command(...)` instead of
-  `executeDbAdminCommand`, and promise reads for state/genesis. `fillInMemoryBlocks`,
-  `lastBlock`, `truncateBlocks`, `restoreBlocks` (including `drop`), `cache`
-  reads/flush/marker, `chain` block reads/replay, `leaderStats`, `rankings`,
-  `notifications`, `txHistory`, `p2p` QUERY_BLOCK, and `main.js` schedule reads
-  are promise-based. The `useNewUrlParser`/`useUnifiedTopology` options are gone.
-- **HTTP endpoints:** `feed`, `votes`, `trending`, `hot`, `content`, `new`,
-  `p2p`, `blog`, `history`, `image`, `rewards`, `accounts`, `account`,
-  `accountPrice`, `allminers`, `block`, `distributed`, `followers`, `follows`,
-  `leader`, `notifications`, `playlist`, `rank`, `supply`, `tx`,
-  `accountByKey`, `distribution` no longer pass driver callbacks.
-- **Docker genesis:** the inline `MongoClient.connect(..., cb)` in
-  `docker/testnet/scripts/testnet-genesis.sh` is an async IIFE with
-  `await c.close()`.
-- **Tests:** the fakes in `test/block-apply-serialization.js` and
-  `test/query-block-errors.js` now return promises; new
-  `test/mongo-init-promise.js` drives the converted `mongo.init` with a fake
-  driver (one connect, one callback, `admin().command`, state/genesis reads).
-  Result: **61/61 suites pass, 0 lint errors**.
+- **Dependency:** `mongodb@7.10.0` in `package.json`/`package-lock.json`
+  (Node engine `>=20.19`; project declares `>=24`). `bson@4.7.2` remains the
+  top-level package for the BSON block file; the driver's nested `bson@7.3.4`
+  is not exposed across the driver boundary.
+- **Direct driver surface:** `mongo.init` uses `await
+  MongoClient.connect(...)`, `admin().command` instead of
+  `executeDbAdminCommand`, and promise reads/writes for state, genesis,
+  blocks, snapshots, cache flush/marker, stats, notifications, replay and
+  p2p. `useNewUrlParser`/`useUnifiedTopology` are gone. The last missed
+  callback (`/count`) is converted and pinned by `test/count-endpoint.js`.
+- **Standalone scripts:** `scripts/updateKeys.js`, `reservedNames.js`,
+  `investorsDist.js`, `tipvote_updater.js`, `mega_generic_test.js` and
+  `docker/scripts/restartMining.js` now use `await`/`.then` and no removed
+  options. `docker/testnet/scripts/testnet-genesis.sh` was already an async IIFE.
+- **Tests:** `64/64` suites pass (including the real transfer/partial-flush
+  suites and `test/count-endpoint.js`), lint 0 errors. The suite is unchanged
+  in its use of the fake DB; no driver callback shim was added.
+- **Real Mongo:** smoke **PASS** on the remote `fasolo-nitro15` against
+  MongoDB **6.0.2** (container `avalon-drills-mongodb2`, host port 37017):
+  promise `mongo.init` (connect, `admin().command`, state/genesis reads),
+  `lastBlock`, `fillInMemoryBlocks`, `truncateBlocks`, and the rollback-marker
+  round-trip. The smoke creates and drops a throw-away database.
+- **Audit:** `npm audit --omit=dev` is now **8 findings: 5 moderate
+  (`open-graph-scraper`/`cheerio` chain) and 3 low (no fix), 0 critical,
+  0 high**. The `mongodb <7.8.0` critical is gone. `npm audit fix --force`
+  remains forbidden: it still proposes broad package removals/downgrades.
 
-**Validation completed on the remote `fasolo-nitro15` (`~/avalon-phase1`):**
+**Release actions still outstanding:**
 
-- Real-Mongo smoke **PASS** against MongoDB 6.0.2: promise `mongo.init`
-  (connect, `admin().command`, state/genesis reads), `lastBlock`,
-  `fillInMemoryBlocks`, `truncateBlocks`, and the rollback-marker round-trip.
-- Drills **PASS** with the Phase-1 code: **G1, G2, G5, G6, G7, G8, G9, G10,
-  G11, G12, G13, G14** (standard, long jail, partition, clock skew,
-  equivocation, FF-asymmetric, old-node, halt/restart, breaker-off, single-vote,
-  restart/rejoin), with block and state hash convergence after each rejoin.
-- **61/61 suites and 0 lint errors** on the remote.
-
-**Still before Stage 2 (driver swap):**
-
-- Run the remaining long drills **G3** (incomplete: the remote became
-  unreachable while waiting for both victims to be jailed) and **G4** (standby
-  promotion) when the drill host is back.
-- Run the real-Mongo integration against the production server version.
-- Re-check R39/R40 timeouts under production-like database load (the drills
-  covered restart/halt but not a saturated database).
+- Commit/tag the `2.5.0` version bump (prepared with
+  `npm version 2.5.0 --no-git-tag-version`); no commit, tag or push was made
+  in this workspace.
+- Re-run the multi-node drill matrix on the **driver-7 build**. The previously
+  recorded matrix (G1–G14, including G2/G3/G4, G12, G14) was executed on the
+  Phase-1/driver-4 build; it validates the application behavior but not the
+  new driver. At minimum G1, G10/G11, G12, G13 and G14 plus the persistence
+  checks should be repeated after the tag.
+- Confirm the production MongoDB server version is in the driver-7
+  compatibility matrix (the drill/CI server is 6.0.2).
+- Re-check R39/R40 (`maxTimeMS`, checkpoint/state flush, durable finality)
+  under production-like database load; the real smoke does not saturate the
+  pool.
 
 ## 9. Risks / open questions
 
 - **Callback shim not chosen**, so no hidden v4-emulation layer; the risk shifts
   to error/ordering semantics inside the converted `cache.js` flush and
   `chain.js` replay loops. Cover them with the real-Mongo test and drills.
-- **`executeDbAdminCommand` → `admin().command`** must be validated on the
-  target server (the setting is best-effort today).
-- **Production server version** must be in the driver 7 compatibility matrix.
+- **`executeDbAdminCommand` → `admin().command`** was exercised by the
+  MongoDB 6.0.2 smoke; verify the same setting on the production server.
+- **Production server version** must be in the driver 7 compatibility matrix
+  (the drill/CI server is 6.0.2).
 - **Timeouts:** v7 must still bound the serial apply queue (R39) and the
   durable finality/checkpoint writes (R40); re-run the load/restart checks.
 - **Audit expectation:** the critical is cleared; **5 moderate**

@@ -6,7 +6,7 @@ recovery, and the multi-node drill matrix.
 | Item | Value |
 |---|---|
 | Branch | `new_net` |
-| Commit | `e337ea1e465dc3187caa2f76807082ac1294ff63` (plus the R39/R40 working-tree changes under test) |
+| Commit | `0f48fdd` + driver-7/test hardening; package version **2.5.0** prepared (uncommitted) |
 | Declared runtime | Node.js **>= 24.0.0** (`package.json` `engines`) |
 | Drill network | Docker Compose project `avalon-drills` (5 leaders + 2 standbys + bootstrap) |
 
@@ -39,6 +39,7 @@ The rollback path is covered without Mongo by injecting the I/O:
 | Failure injected | Suite |
 |---|---|
 | Block stored, state flush/checkpoint not completed | `test/block-apply-serialization.js`, `test/block-apply-bson-retry.js` |
+| **Partial** flush with a real transfer: alice write lands, bob fails; retry/restart | `test/block-apply-partial-flush-bson.js`, `test/block-apply-partial-flush-mongo.js` (real signed transfer, real cache, real block store; same-process retry plus restart through the production `stateSnapshot.save/restore`; compares balances, leader reward, jail/absence, in-memory head, durable marker and block store with a clean application) |
 | Slow/hung Mongo write | `test/block-apply-serialization.js`, `test/jail-checkpoint-monotonic.js` |
 | Crash between swap and marker clear | `test/rollback-marker-crash.js` |
 | Rollback rebuild on BSON and Mongo stores | `test/rollback-rebuild-bson.js`, `test/rollback-rebuild-mongo.js` |
@@ -94,15 +95,15 @@ helper's own `pass` line and the hash checks above.
 | Item | Result |
 |---|---|
 | `node -v` | **PASS** — `v24.22.2` locally, `v24.23.0` on the remote |
-| `npm test` | **PASS** — 61/61 suites locally and on the remote `fasolo-nitro15` |
+| `npm test` | **PASS** — **64/64** suites locally (including the partial-flush BSON/Mongo and `/count` suites); runner per-suite timeout raised 60s → 120s after a transient `audit-fixes` ETIMEDOUT under host I/O pressure. The previous 61/61 remote matrix was on the Phase-1 build |
 | `npm run lint` | **PASS** — 0 errors |
-| `npm audit --omit=dev` | **REVIEW** — 9 findings (3 low, 5 moderate, 1 critical: `mongodb <7.8.0` SRV validation; fix is a breaking major upgrade to 7.x, not applied) |
+| `npm audit --omit=dev` | **PASS (critical cleared)** — 8 findings: 5 moderate (`open-graph-scraper`/`cheerio` chain), 3 low (no fix), **0 critical/high**; `mongodb@7.10.0`; real-Mongo smoke on MongoDB 6.0.2 passed |
 | Compose overlays | **PASS** — base, drills, halt-breaker-off, single-vote, clock-skew, qc-shadow all `config -q` |
 | Drill script syntax | **PASS** — all `docker/testnet/drills/*.sh` and scripts pass `bash -n` |
 | Standard drills | **PASS on the remote** (`~/avalon-phase1`, Phase-1 code): **G1** 60 blocks with miner5 down, hash 6/6 at #132; **G5** 3/2 partition, minority caught up, hashes 6/6 at #97/#98; **G6** ±300 ms skew, hashes 6/6 at #70; **G7** equivocation, exact statehash 6/6 at #90; **G8** asymmetric FF, exact statehash 6/6 at #121; **G9** old node stayed observer, no fork; **G10** halt at #124, resume 123→129; **G11** 2 leaders killed, recovered at #63, hashes 6/6; **G13** backup at #72, stale restart, block hash 8/8 at #76, no competing block. Local G1/G13 also passed earlier |
 | G12 breaker-off | **PASS on the remote** — halt at #62 with `haltBreaker=false`, resume 62→67, block hash 6/6 at #67, statehash 6/6 at #68 |
 | G14 single-vote | **PASS on the remote** — `singleVote=true`, advanced 82→85 without the scheduled leader, block hash 7/7 and statehash 7/7 at #85, view-change finalized cleanly with no FF/halt-breaker |
-| Phase 1 Mongo promise conversion | **PASS** — every direct driver call uses promises (still `mongodb@4.17.2`); 61/61 + lint 0; real-Mongo smoke against MongoDB 6.0.2 passed (`mongo.init`, `lastBlock`, `fillInMemoryBlocks`, `truncateBlocks`, rollback marker) |
+| MongoDB driver v7 | **PASS** — `mongodb@7.10.0`; every direct driver call uses promises (including `/count` and the standalone scripts); `bson@4` stays for the block file; 64/64 + lint 0; real-Mongo smoke against MongoDB 6.0.2 passed (`mongo.init`, `lastBlock`, `fillInMemoryBlocks`, `truncateBlocks`, rollback marker) |
 | Long drills | **G2 PASS** — miner5 jailed, eligible=4, hashes 6/6 at #226. **G3 PASS** — both victims jailed at #281, chain advanced 151 blocks, eligible set reduced to 4, block hash 6/6 at #281 and statehash 6/6 at #282. **G4 PASS** — miner5 jailed at #775; standby1 promoted into the active leader set and into the schedule shuffle; block hash 6/6 at #805 and statehash 6/6 at #805. The setup harness was fixed for this run: `setup-testnet.js` verifies account creation, balance, `pub_leader` and the master's `approves` on-chain (instead of trusting the CLI tx hash), writes `.env` before voting so the miners are running when the rotation moves to them, and uses a 300 s block-wait margin |
 | Live R40 durable finality | **PASS** — after a real miner4 restart, `consensusFinality` persisted `{height:90, hash:…}`, the restart verified it against the canonical block and reported `localFinality.source=local-finalized`, `durable=true` at #190 |
 
@@ -128,5 +129,7 @@ bounds must not abort long server-side genesis/snapshot/rebuild operations.
   `jailBlocks` window; they are not part of the fast gate.
 - Production-scale data (mainnet block/state size, Mongo latency, pool
   saturation) is not represented by the 8-node testnet.
-- The Mongo SRV advisory reported by `npm audit` is not exercised by the
-  direct `mongodb://` testnet URL; review before upgrading the driver.
+- The Mongo SRV advisory reported by the old `npm audit` is resolved by the
+  driver-7 upgrade; the remaining 5 moderate/3 low findings are recorded above.
+  The driver-7 build has not yet been re-run through the full multi-node drill
+  matrix: the recorded matrix was executed on the Phase-1/driver-4 build.

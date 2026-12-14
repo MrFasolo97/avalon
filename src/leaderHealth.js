@@ -391,6 +391,11 @@ const leaderHealth = {
                     lastProcessedHash: current.lastProcessedHash
                 }
                 if (Number.isInteger(current.writeSeq)) filter.writeSeq = current.writeSeq
+                // Legacy checkpoint written before R39: it has no sequence. The
+                // first conditional write must match only the un-upgraded
+                // document; a rollback restore adds writeSeq, so a late legacy
+                // write must not match the restored document.
+                else filter.writeSeq = { $exists: false }
                 const res = await withTimeout(Promise.resolve(col.updateOne(
                     filter,
                     { $set: {

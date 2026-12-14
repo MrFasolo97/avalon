@@ -6,7 +6,7 @@
 
 const crypto = require('crypto')
 
-const OPERATORS = ['$lte', '$gte', '$gt', '$lt', '$ne', '$in']
+const OPERATORS = ['$lte', '$gte', '$gt', '$lt', '$ne', '$in', '$exists']
 
 const matches = (doc, query = {}) => Object.keys(query).every(key => {
     const expected = query[key]
@@ -22,6 +22,7 @@ const matches = (doc, query = {}) => Object.keys(query).every(key => {
             case '$lt': return doc[key] < value
             case '$ne': return doc[key] !== value
             case '$in': return value.indexOf(doc[key]) !== -1
+            case '$exists': return value ? doc[key] !== undefined : doc[key] === undefined
             default: return false
             }
         })

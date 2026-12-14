@@ -128,6 +128,54 @@ async function main() {
         }
     })
 
+    await test('legacy checkpoint without writeSeq: the restore fence protects the restored document', async () => {
+        await reset()
+        process.env.AUTO_ROLLBACK = '1'
+        try {
+            // A checkpoint written by a pre-R39 node has no writeSeq. The first
+            // conditional write after the upgrade reads it and builds a filter
+            // that matches only the un-upgraded document ($exists:false). It is
+            // still in flight when a rollback restores the legacy document and
+            // bumps its sequence.
+            await checkpointCol.insertOne({
+                _id: leaderHealth.checkpointId,
+                lastProcessedHeight: 5,
+                lastProcessedHash: 'h5',
+                leaders: {}
+            })
+            await baseDb.collection('state').updateOne(
+                { _id: 0 }, { $set: { headBlock: 5 } }, { upsert: true })
+            assert.strictEqual(await stateSnapshot.save(5), true)
+
+            updateDelayMs = 300
+            const legacy = leaderHealth.persistCheckpoint(10, 'h10', baseDb)
+            await sleep(60) // the 40 ms bound elapsed; the update is in flight
+            updateDelayMs = 0
+
+            assert.strictEqual(await stateSnapshot.restore(5), 5)
+            // Production does this inside mongo.resetDerivedState().
+            await leaderHealth.markCheckpointRestored(baseDb)
+
+            await sleep(350)
+            assert.strictEqual(await legacy, false, 'the conditional write timed out')
+            const doc = await leaderHealth.loadCheckpoint(baseDb)
+            // The late write's filter requires writeSeq to be absent; the
+            // restored document has one, so the restored branch survives.
+            assert.strictEqual(doc.lastProcessedHeight, 5,
+                'the restored legacy height must survive the late write')
+            assert.strictEqual(doc.lastProcessedHash, 'h5',
+                'the restored branch must not be replaced by the late write')
+            assert.ok(doc.writeSeq >= 2, 'the restore bumps the sequence')
+            assert.ok(leaderHealth._checkpointSeq >= 2,
+                'the in-memory sequence was bumped by the restore')
+        } finally {
+            delete process.env.AUTO_ROLLBACK
+            for (const name of stateSnapshot.collections)
+                await baseDb.collection('stateSnapshot_5_' + name).deleteMany({})
+            await baseDb.collection('stateSnapshots').deleteMany({})
+        }
+    })
+
     console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED')
         + ' (' + passed + ' passed, ' + failed + ' failed)')
     process.exit(failed === 0 ? 0 : 1)

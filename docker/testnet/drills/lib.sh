@@ -135,8 +135,13 @@ wait_node_synced() {
     local timeout="${2:-150}"
     local deadline=$((SECONDS + timeout))
     local mine target
+    # Fix the target once. If the chain keeps advancing while a restarted node
+    # catches up, re-reading the bootstrap head on every poll creates a moving
+    # target the node may never meet; the drill then reports a false catch-up
+    # failure (G7/G8/G10/G11/G13). The caller only needs the node to reach the
+    # head that existed when it started waiting.
+    target=$(get_height)
     while [ $SECONDS -lt $deadline ]; do
-        target=$(get_height)
         mine=$(api_get "$container" "/count" | grep -oP '"count":\s*\K[0-9]+' || echo "0")
         if [ -n "$mine" ] && [ "$target" != "0" ] && [ "$mine" -ge "$target" ] 2>/dev/null; then
             return 0

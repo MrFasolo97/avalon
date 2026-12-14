@@ -40,8 +40,24 @@ clear_all_delays
 sleep 5
 
 NODES=("$BOOTSTRAP" "${LEADERS[@]}")
+# The chain keeps advancing while we check catch-up. Waiting for each node to
+# reach the *moving* bootstrap head can never finish on a fast chain: capture a
+# fixed target once and require every node to reach it. `verify_chain_agreement`
+# below then compares the actual block hash at the minimum common height.
+target=$(get_height)
+log "Waiting for every node to reach at least #$target..."
 for c in "${NODES[@]}"; do
-    wait_node_synced "$c" 180 || fail "$c did not converge to the common height"
+    deadline=$((SECONDS + 300))
+    h=""
+    while [ $SECONDS -lt $deadline ]; do
+        h=$(api_get "$c" "/count" | grep -oP '"count":\s*\K[0-9]+' || echo "")
+        if [ -n "$h" ] && [ "$h" -ge "$target" ] 2>/dev/null; then
+            break
+        fi
+        sleep 2
+    done
+    [ -n "$h" ] && [ "$h" -ge "$target" ] 2>/dev/null \
+        || fail "$c did not converge to #$target within 300s (height ${h:-?})"
 done
 
 require_exact_statehash "${NODES[@]}"

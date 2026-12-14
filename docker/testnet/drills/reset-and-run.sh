@@ -148,33 +148,34 @@ verify_topology() {
 
 wait_synced() {
     log "sync: waiting for all nodes to answer and match the bootstrap"
+    # Capture the target once. Re-reading the moving head on every poll made a
+    # lagging node fail to "converge" forever on a fast chain (480 s reset abort,
+    # e.g. before G10/G13). The drill only needs a common known height; the
+    # per-drill agreement helpers still compare the canonical hash.
+    local target
+    target=$(get_height)
+    while [ -z "$target" ] || [ "$target" = "0" ]; do
+        sleep 5
+        target=$(get_height)
+    done
     local deadline=$((SECONDS + 480))
     while [ $SECONDS -lt $deadline ]; do
-        local head c all_ok=1
-        head=$(get_height)
-        if [ -z "$head" ] || [ "$head" = "0" ]; then
-            sleep 10
-            continue
-        fi
+        local c all_ok=1
         for c in "${EXPECTED_NODES[@]}"; do
             local h
-            h=$(api_get "$c" "/count" | grep -oP '"count":\s*\K[0-9]+')
-            if [ -z "$h" ]; then
-                all_ok=0
-                break
-            fi
-            if [ $((head - h)) -gt "$READY_LAG" ]; then
+            h=$(api_get "$c" "/count" | grep -oP '"count":\s*\K[0-9]+' || echo "")
+            if [ -z "$h" ] || [ "$h" -lt "$target" ] 2>/dev/null; then
                 all_ok=0
                 break
             fi
         done
         if [ "$all_ok" = "1" ]; then
-            log "sync: all ${#EXPECTED_NODES[@]} nodes within ${READY_LAG} block(s) of #${head}"
+            log "sync: all ${#EXPECTED_NODES[@]} nodes reached #${target}"
             return 0
         fi
         sleep 10
     done
-    fatal "nodes did not converge within 480s"
+    fatal "nodes did not reach #${target} within 480s"
 }
 
 verify_leader_health() {

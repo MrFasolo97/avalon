@@ -52,10 +52,32 @@ pass "Backup filled the slot at #$slot_height while $VICTIM was down"
 # still be an in-flight candidate on peers rather than a finalised head.
 log "Restarting $VICTIM from its stale view"
 docker start "$VICTIM" >/dev/null 2>&1 || fail "could not restart $VICTIM"
-wait_node_synced "$VICTIM" 200 || fail "$VICTIM did not catch up within 200s after restart (a slow catch-up is NOT a fork)"
+wait_node_synced "$VICTIM" 300 || fail "$VICTIM did not catch up within 200s after restart (a slow catch-up is NOT a fork)"
 
 # The whole network must be advancing again, then every node must agree.
 settle_testnet 240 || true
+
+# The explicit #slot_height+1 check below needs every node to actually hold that
+# block. `verify_chain_agreement` is alignment-free and can pass at a lower
+# common height while the restarted node is still one block behind; wait for a
+# fixed target before reading the exact blocks.
+NODES=("$BOOTSTRAP" "${LEADERS[@]}" "${STANDBYS[@]}")
+target=$((slot_height + 1))
+log "Waiting for every node to reach at least #$target before the fork check..."
+for c in "${NODES[@]}"; do
+    deadline=$((SECONDS + 300))
+    h=""
+    while [ $SECONDS -lt $deadline ]; do
+        h=$(api_get "$c" "/count" | grep -oP '"count":\s*\K[0-9]+' || echo "")
+        if [ -n "$h" ] && [ "$h" -ge "$target" ] 2>/dev/null; then
+            break
+        fi
+        sleep 2
+    done
+    [ -n "$h" ] && [ "$h" -ge "$target" ] 2>/dev/null \
+        || fail "$c did not reach #$target within 300s (height ${h:-?})"
+done
+
 verify_chain_agreement "$BOOTSTRAP" "${LEADERS[@]}" "${STANDBYS[@]}"
 
 # Explicitly check the two heights around the backup slot: a stale-head fork

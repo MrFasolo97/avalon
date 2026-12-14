@@ -49,10 +49,31 @@ fi
 clear_all_delays
 wait_blocks 5 90 || fail "chain did not settle after delays were removed"
 
-# STRICT convergence across the full 5-leader set plus bootstrap.
-require_exact_statehash \
-    avalon-drills-bootstrap \
-    avalon-drills-miner1 avalon-drills-miner2 avalon-drills-miner3 \
+# The chain keeps advancing after the delays are removed. The victim and the
+# delayed leaders need a moment to reach a common height before the strict hash
+# comparison; waiting for the moving head caused a false "-no common height".
+NODES=(
+    avalon-drills-bootstrap
+    avalon-drills-miner1 avalon-drills-miner2 avalon-drills-miner3
     avalon-drills-miner4 avalon-drills-miner5
+)
+target=$(get_height)
+log "Waiting for every node to reach at least #$target before the exact hash check..."
+for c in "${NODES[@]}"; do
+    deadline=$((SECONDS + 300))
+    h=""
+    while [ $SECONDS -lt $deadline ]; do
+        h=$(api_get "$c" "/count" | grep -oP '"count":\s*\K[0-9]+' || echo "")
+        if [ -n "$h" ] && [ "$h" -ge "$target" ] 2>/dev/null; then
+            break
+        fi
+        sleep 2
+    done
+    [ -n "$h" ] && [ "$h" -ge "$target" ] 2>/dev/null \
+        || fail "$c did not reach #$target within 300s (height ${h:-?})"
+done
+
+# STRICT convergence across the full 5-leader set plus bootstrap.
+require_exact_statehash "${NODES[@]}"
 
 print_leader_health

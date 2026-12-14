@@ -67,7 +67,16 @@ pass "Chain halted at $last as expected"
 log "Restarting all leaders to resume"
 start_nodes "${LEADERS[@]}"
 
-if wait_blocks 5 180; then
+# The three restarted leaders have to load their state and rejoin before the
+# 5-block resume can be measured. Without this wait the script raced the node
+# startup (especially with driver 7 / a loaded host) and reported a resume
+# failure while the restarted nodes were still catching up.
+log "Waiting for every restarted leader to catch up..."
+for v in "${LEADERS[@]}"; do
+    wait_node_synced "$v" 300 || fail "$v did not catch up within 300s after restart"
+done
+
+if wait_blocks 5 300; then
     end_height=$(get_height)
     pass "Chain resumed after the leaders returned (height $start_height -> $end_height)"
 else

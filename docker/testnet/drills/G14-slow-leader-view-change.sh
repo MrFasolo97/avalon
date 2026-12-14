@@ -55,7 +55,7 @@ end_height=$(get_height)
 log "G14: advanced $start_height -> $end_height without the scheduled leader"
 
 start_nodes "$scheduled_container"
-wait_node_synced "$scheduled_container" 180 || fail "$scheduled_container did not catch up"
+wait_node_synced "$scheduled_container" 300 || fail "$scheduled_container did not catch up"
 verify_statehash_match "$BOOTSTRAP" "${LEADERS[@]}" "$scheduled_container"
 
 # At least one finalized block must have been produced by a different leader.

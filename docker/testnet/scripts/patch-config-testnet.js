@@ -47,6 +47,12 @@ const overlay = {
             forceFinalize: true,
             skipRecording: true,
             skipStrict: true,
+            // The testnet overlay must enable the jail/absence gate explicitly:
+            // the mainnet history enables it only at 13,325,000, so without this
+            // key `leaderHealth.jailActivationHeight()` stayed at 13,325,000 and
+            // processBlock returned immediately. G5/G8/G10 then could never
+            // record the isolated leaders as absent and the majority stalled.
+            jailEnabled: true,
             quorumMin: 3,
             quorumEligibility: 'lastTurn',
             jailMissThreshold: 30,

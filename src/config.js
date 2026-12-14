@@ -365,6 +365,15 @@ let config = {
             })
         }
         
+        // main.js assigns the global `config` to the result of read(0); other
+        // modules (leaderHealth, consensus) still need the activation/read
+        // helpers after that assignment. Keep them non-enumerable so config
+        // iteration/serialization sees only consensus parameters.
+        Object.defineProperties(finalConfig, {
+            read: { value: config.read, enumerable: false },
+            activationHeight: { value: config.activationHeight, enumerable: false },
+            history: { value: config.history, enumerable: false }
+        })
         return finalConfig
     },
     // Deterministic activation height for a boolean chain rule. Derived only

@@ -696,9 +696,18 @@ let p2p = {
                 }
                 let ffServed = false
                 for (const ffHash of req.hashes) {
-                    const found = consensus.findPossBlockByHash && consensus.findPossBlockByHash(ffHash)
+                    // A candidate may live only in the FF proposal set: a node
+                    // that received the proposal (or kept it after a restart)
+                    // must still be able to serve it. Looking only at possBlocks
+                    // made the fetch fail with "not held locally" while the
+                    // candidate was in ffProposals, which could leave a halted
+                    // chain split after a restart (G12).
+                    const found = consensus.ffBlockOf
+                        ? consensus.ffBlockOf(req.height, ffHash)
+                        : (consensus.findPossBlockByHash && consensus.findPossBlockByHash(ffHash)
+                            ? consensus.findPossBlockByHash(ffHash).block : null)
                     if (found) {
-                        p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: found.block })
+                        p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: found })
                         ffServed = true
                         continue
                     }

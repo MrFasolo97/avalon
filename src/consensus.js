@@ -1490,6 +1490,10 @@ let consensus = {
         for (const h of hashes) {
             if (typeof h !== 'string' || seen[h]) continue
             seen[h] = true
+            // A candidate already known through ffProposals does not need a
+            // fetch; treating it as missing created a request storm while the
+            // node could serve it locally.
+            if (consensus.ffBlockOf && consensus.ffBlockOf(height, h)) continue
             if (consensus.findPossBlockByHash(h)) continue
             if (consensus._ffFetchAt[height + ':' + h]) continue
             missing.push(h)

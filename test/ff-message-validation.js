@@ -200,6 +200,21 @@ test('a relevant request is relayed', () => {
     assert.strictEqual(sender.sent.filter(m => m.t === 8).length, 0, 'never back to the sender')
 })
 
+test('an FF_FETCH is served from ffProposals when possBlocks lacks it', () => {
+    const { sender } = reset()
+    const block = signedBlock()
+    global.consensus.ffBlockOf = (height, hash) =>
+        height === block._id && hash === block.hash ? block : null
+    try {
+        sender.deliver(fetchMsg({ height: block._id, hashes: [block.hash] }))
+        const replies = sender.sent.filter(m => m.t === 9)
+        assert.strictEqual(replies.length, 1, 'the proposal-held candidate must be served')
+        assert.strictEqual(replies[0].d.hash, block.hash)
+    } finally {
+        delete global.consensus.ffBlockOf
+    }
+})
+
 test('an oversized hash list is capped before relaying', () => {
     const { otherA, sender } = reset()
     const many = []

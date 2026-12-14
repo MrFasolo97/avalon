@@ -59,6 +59,7 @@ consensus.activeLeaders = () => ['miner2']
 // Keep the real implementation: one test asserts its legacy-mode delegation.
 const realEligibleLeaders = consensus.eligibleLeaders.bind(consensus)
 consensus.eligibleLeaders = () => ALL.slice()
+const realResolveForceFinalize = consensus._resolveForceFinalize
 consensus._resolveForceFinalize = () => {}
 
 function proposal(sender, hash) {
@@ -169,10 +170,89 @@ test('qcEligible() uses eligibleLeaders(), so the QC threshold cannot diverge', 
         'the QC eligible set must be the canonical five, not the collapsed active view')
 })
 
-// R36 is asserted by inspection rather than here: driving _resolveForceFinalize
-// to the tally needs the retry ladder and a real candidate/apply path that this
-// harness does not provide (same limitation as the precommit test above), and a
-// test that cannot fail without the fix is worse than no test.
+// R36: the FF tally must count only respondents that are in the same eligible
+// set the threshold divides by. Drive the real resolver with a controlled
+// threshold: three eligible votes plus an ineligible stranger would be four
+// raw votes, but the filtered tally is three and must not fire.
+test('R36: an ineligible respondent cannot complete the FF quorum', () => {
+    const prevEligible = consensus.eligibleLeaders
+    const prevThreshold = consensus._getQuorumThreshold
+    const prevApply = consensus._applyForceFinalize
+    const prevSockets = p2p.sockets
+    let applied = 0
+    try {
+        consensus.eligibleLeaders = () => ALL.slice()
+        consensus._getQuorumThreshold = () => 4
+        consensus._applyForceFinalize = () => { applied++ }
+        consensus._resolveForceFinalize = realResolveForceFinalize
+        consensus.finalizing = false
+        consensus.ffResolveTimeout = null
+        consensus.ffProposals = {
+            height: 61,
+            proposals: {
+                h1: localCandidate('h1'),
+                h2: localCandidate('h2')
+            },
+            respondents: {
+                miner1: 'h1', miner2: 'h1', miner3: 'h1',
+                stranger: 'h1'
+            },
+            respondentTs: {}
+        }
+        p2p.sockets = []
+        consensus._resolveForceFinalize(61, 0, 0)
+        assert.strictEqual(applied, 0,
+            'the ineligible stranger must not create an eligible quorum')
+    } finally {
+        clearTimeout(consensus.ffResolveTimeout)
+        consensus.ffResolveTimeout = null
+        consensus._resolveForceFinalize = () => {}
+        consensus.eligibleLeaders = prevEligible
+        consensus._getQuorumThreshold = prevThreshold
+        consensus._applyForceFinalize = prevApply
+        p2p.sockets = prevSockets
+    }
+})
+
+test('R36: four eligible respondents do complete the FF quorum', () => {
+    const prevEligible = consensus.eligibleLeaders
+    const prevThreshold = consensus._getQuorumThreshold
+    const prevApply = consensus._applyForceFinalize
+    const prevSockets = p2p.sockets
+    let applied = 0
+    try {
+        consensus.eligibleLeaders = () => ALL.slice()
+        consensus._getQuorumThreshold = () => 4
+        consensus._applyForceFinalize = () => { applied++ }
+        consensus._resolveForceFinalize = realResolveForceFinalize
+        consensus.finalizing = false
+        consensus.ffResolveTimeout = null
+        consensus.ffProposals = {
+            height: 61,
+            proposals: {
+                h1: localCandidate('h1'),
+                h2: localCandidate('h2')
+            },
+            respondents: {
+                miner1: 'h1', miner2: 'h1', miner3: 'h1', miner4: 'h1',
+                stranger: 'h1'
+            },
+            respondentTs: {}
+        }
+        p2p.sockets = []
+        consensus._resolveForceFinalize(61, 0, 0)
+        assert.strictEqual(applied, 1,
+            'four eligible votes must satisfy the controlled quorum')
+    } finally {
+        clearTimeout(consensus.ffResolveTimeout)
+        consensus.ffResolveTimeout = null
+        consensus._resolveForceFinalize = () => {}
+        consensus.eligibleLeaders = prevEligible
+        consensus._getQuorumThreshold = prevThreshold
+        consensus._applyForceFinalize = prevApply
+        p2p.sockets = prevSockets
+    }
+})
 
 console.log('\n' + (failed === 0 ? 'ALL PASS' : failed + ' FAILED') + ' (' + passed + ' passed, ' + failed + ' failed)')
 process.exit(failed === 0 ? 0 : 1)

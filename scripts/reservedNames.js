@@ -1,5 +1,4 @@
 const MongoClient = require('mongodb').MongoClient;
-const assert = require('assert');
 
 var publicKey = '25hQu969FKTma1sVQH1dtvYqsdJKowKbTZzMpPsrwbvKM'
 var reservedUsernames = [
@@ -55,11 +54,11 @@ const url = 'mongodb://localhost:27017';
 const dbName = 'avalon2';
  
 // Use connect method to connect to the server
-MongoClient.connect(url, {useUnifiedTopology: true}, function(err, client) {
-    assert.equal(null, err);
-    console.log("Connected successfully to server");
-    
-    const db = client.db(dbName);
+;(async () => {
+    const client = await MongoClient.connect(url)
+    console.log("Connected successfully to server")
+
+    const db = client.db(dbName)
 
     console.log(reservedUsernames.length)
     for (let i = 0; i < reservedUsernames.length; i++) {
@@ -78,10 +77,11 @@ MongoClient.connect(url, {useUnifiedTopology: true}, function(err, client) {
                 ts: new Date().getTime()
             }
         }
-        db.collection('accounts').insertOne(newUser, function(err, res) {
-            if (err) throw err;
-        })
+        await db.collection('accounts').insertOne(newUser)
     }
- 
-//   client.close();
-});
+
+    await client.close()
+})().catch(err => {
+    console.error(err)
+    process.exit(1)
+})

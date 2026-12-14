@@ -1,5 +1,4 @@
 const MongoClient = require('mongodb').MongoClient;
-const assert = require('assert');
 const secp256k1 = require('secp256k1')
 const bs58 = require('base-x')('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz')
 
@@ -63,25 +62,26 @@ const url = 'mongodb://localhost:27017';
 const dbName = 'avalon2';
  
 // Use connect method to connect to the server
-MongoClient.connect(url, {useUnifiedTopology: true}, function(err, client) {
-    assert.equal(null, err);
-    console.log("Connected successfully to server");
-    
-    db = client.db(dbName);
+;(async () => {
+    const client = await MongoClient.connect(url)
+    console.log("Connected successfully to server")
+
+    const db = client.db(dbName)
 
     console.log('Updating '+newKeys.length)
-    for (let i = 0; i < newKeys.length; i++) {
-        updateOneKey(newKeys[i])
-    }
- 
-//   client.close();
-});
+    for (let i = 0; i < newKeys.length; i++)
+        await updateOneKey(db, newKeys[i])
 
-function updateOneKey(newKey) {
+    await client.close()
+})().catch(err => {
+    console.error(err)
+    process.exit(1)
+})
+
+async function updateOneKey(db, newKey) {
     var username = newKey[1].replace('@','').toLowerCase().trim()
-    db.collection('accounts').updateOne({name: username}, {$set: {pub: newKey[0]}}, function(err, res) {
-        if (!res.matchedCount)
-            console.log(username+' didnt match')
-        if (err) throw err;
-    })
+    const res = await db.collection('accounts').updateOne(
+        {name: username}, {$set: {pub: newKey[0]}})
+    if (!res.matchedCount)
+        console.log(username+' didnt match')
 }

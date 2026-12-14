@@ -25,7 +25,7 @@
     "growint": "^1.0.1",
     "javalon2": "^1.1.10",
     "log4js": "^6.9.1",
-    "mongodb": "^4.17.2",
+    "mongodb": "^7.10.0",
     "node-fetch-commonjs": "^3.3.2",
     "oembed-parser": "^1.5.2",
     "open-graph-scraper": "^4.11.1",

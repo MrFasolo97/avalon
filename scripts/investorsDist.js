@@ -1,5 +1,4 @@
 const MongoClient = require('mongodb').MongoClient;
-const assert = require('assert');
 
 var investors = [
     ['mar1u5february', 150000],
@@ -560,35 +559,33 @@ const url = 'mongodb://localhost:27017';
 const dbName = 'avalon2';
  
 // // Use connect method to connect to the server
-MongoClient.connect(url, {useUnifiedTopology: true}, function(err, client) {
-    assert.equal(null, err);
-    console.log("Connected successfully to server");
-    
-    db = client.db(dbName);
+;(async () => {
+    const client = await MongoClient.connect(url)
+    console.log("Connected successfully to server")
+
+    const db = client.db(dbName)
 
     console.log(investors.length)
-    for (let i = 0; i < investors.length; i++) {
-        deliver(investors[i])
-    }
- 
-//   client.close();
-});
+    for (let i = 0; i < investors.length; i++)
+        await deliver(db, investors[i])
+
+    await client.close()
+})().catch(err => {
+    console.error(err)
+    process.exit(1)
+})
 
 var totalDist = 0
-function deliver(investor) {
+async function deliver(db, investor) {
     var username = investor[0].replace('@','').toLowerCase().trim()
     var amount = investor[1]*100
     totalDist += amount
-    
+
     console.log(username, amount, totalDist)
-    db.collection('accounts').findOne({name: username}, function(err, res) {
-        if (err) throw err;
-        if (!res) throw 'no account for '+username
-        db.collection('accounts').updateOne({name: username}, {$inc: {balance: investor[1]*100}}, function(err, res) {
-            if (!res.matchedCount)
-                console.log('didnt match')
-            // else console.log(username+' ok')
-            if (err) throw err;
-        })
-    })
+    const res = await db.collection('accounts').findOne({name: username})
+    if (!res) throw new Error('no account for '+username)
+    const updated = await db.collection('accounts').updateOne(
+        {name: username}, {$inc: {balance: investor[1]*100}})
+    if (!updated.matchedCount)
+        console.log('didnt match')
 }

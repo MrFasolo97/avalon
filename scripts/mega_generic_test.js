@@ -17,13 +17,19 @@ var beggars = []
 var startTime = null
 var successes = 0
 
-MongoClient.connect('mongodb://localhost:27017', { useNewUrlParser: true }, function(err, client) {
-    this.db = client.db('avalon')
-    db.collection('accounts').find({name: {'$ne': master_name}, pub: master_pub, balance: {'$gt': 999}}).project({name: 1, _id: 0}).toArray(function(err, dbAccs) {
-        accounts = dbAccs.map(o => o.name)
-        startTime = new Date().getTime()
-        foreverDo()
-    })
+;(async () => {
+    const client = await MongoClient.connect('mongodb://localhost:27017')
+    global.db = client.db('avalon')
+    const dbAccs = await global.db.collection('accounts')
+        .find({name: {'$ne': master_name}, pub: master_pub, balance: {'$gt': 999}})
+        .project({name: 1, _id: 0})
+        .toArray()
+    accounts = dbAccs.map(o => o.name)
+    startTime = new Date().getTime()
+    foreverDo()
+})().catch(err => {
+    console.error(err)
+    process.exit(1)
 })
 
 // wait a bit

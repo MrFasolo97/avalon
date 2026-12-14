@@ -12,15 +12,14 @@ module.exports = {
         app.get('/count', (req, res) => {
             if (blocks.isOpen)
                 return res.send({ count: blocks.height })
-            db.collection('blocks').findOne({},{ 
+            db.collection('blocks').findOne({}, {
                 sort: { _id: -1 },
                 projection: { _id: 1 }
-            },(err, count) => {
-                if (err)
-                    res.status(500).send({error: 'could not get latest block'})
-                else
-                    res.send({ count: count._id })
-            })
+            }).then(count => {
+                if (!count)
+                    return res.status(500).send({ error: 'could not get latest block' })
+                res.send({ count: count._id })
+            }, () => res.status(500).send({ error: 'could not get latest block' }))
         })
     }
 }

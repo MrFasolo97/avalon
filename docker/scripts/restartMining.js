@@ -75,23 +75,31 @@ var replayCountMax = 5
 
 var mongo = {
     init: (cb) => {
-        MongoClient.connect(db_url, {
-            useNewUrlParser: true,
-            useUnifiedTopology: true
-        }, function(err, client) {
-            if (err) throw err
-            this.db = client.db(db_name)
-            logr.info('Connected to '+db_url+'/'+this.db.databaseName)
-            cb()
-        })
+        MongoClient.connect(db_url)
+            .then(client => {
+                const connected = client.db(db_name)
+                global.db = connected
+                mongo.db = connected
+                logr.info('Connected to '+db_url+'/'+connected.databaseName)
+                cb()
+            })
+            .catch(err => {
+                logr.error('MongoDB connection failed: '+err.message)
+                throw err
+            })
     },
     dropDatabase: (cb) => {
-        db.dropDatabase(function() {
-            logr.info("Dropped avalon mongo db.")
-            if (typeof cb == 'function') {
-                cb()
-            }
-        })
+        db.dropDatabase()
+            .then(() => {
+                logr.info("Dropped avalon mongo db.")
+                if (typeof cb == 'function') {
+                    cb()
+                }
+            })
+            .catch(err => {
+                logr.error('Could not drop avalon mongo db: '+err.message)
+                throw err
+            })
     },
     getHeadBlock: () => {
         if (typeof db !== 'undefined' && typeof db.state !== 'undefined') {

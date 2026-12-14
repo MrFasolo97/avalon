@@ -8,6 +8,7 @@
 // manual intervention. Also checks the fail-closed paths.
 
 const assert = require('assert')
+const { makeDb } = require('./lib/fakeMongoDb')
 
 // Automatic rollback is opt-in (AUTO_ROLLBACK=0 is the safe default).
 process.env.AUTO_ROLLBACK = '1'
@@ -492,6 +493,101 @@ async function main() {
             mongo.getRollbackMarker = prevGetMarker
             process.exit = prevExit
             p2p.sockets = []
+        }
+    })
+
+    await test('R40 integration: restart fallback + durable floor + rejoin refusal/above-floor', async () => {
+        const db = makeDb('finality-rejoin')
+        global.db = db
+        const prevConsensus = global.consensus
+        const realConsensus = require('../src/consensus')
+        // The p2p harness supplies the consensus methods that are not the
+        // subject of this test; the finality methods stay real.
+        for (const key of ['eligibleLeaders', 'eligibleLeadersAt', 'verifySignature',
+            'getVoteProof', 'resetVoteProofs', 'cancelForceFinalize', 'voteLedger'])
+            realConsensus[key] = prevConsensus[key]
+        realConsensus.eligibilityContextAt = () => ({
+            eligible: leaderNames.slice(),
+            quorum: 4
+        })
+        realConsensus._localFinalizedHeight = null
+        realConsensus._localFinalizedHash = null
+        realConsensus._durableFinality = false
+        realConsensus._finalityReason = null
+        realConsensus._finalityTail = Promise.resolve()
+        global.consensus = realConsensus
+        try {
+            // Restart: no in-memory floor yet. The conservative fallback is the
+            // current head, so the recovered tail is not reorg-able until the
+            // durable floor is verified against the canonical block.
+            assert.strictEqual(realConsensus.localFinality().source, 'head-fallback')
+            assert.strictEqual(realConsensus.localFinality().height, localHead)
+
+            // #7 is locally finalized and durable. Loading it after the restart
+            // must protect #0..#7 and leave only the recovered tail #8..#10
+            // reorg-able.
+            await db.collection('consensusFinality').insertOne({
+                _id: 0, height: 7, hash: 'h7'
+            })
+            const loaded = await realConsensus.loadLocalFinality(db)
+            assert.strictEqual(loaded.verified, true)
+            assert.strictEqual(realConsensus.localFinality().height, 7)
+            assert.strictEqual(realConsensus.localFinality().source, 'local-finalized')
+            assert.strictEqual(realConsensus.localFinality().durable, true)
+
+            calls.length = 0
+            events.length = 0
+            global.__localProof = []
+            p2p._rollbackPending = false
+            p2p.sockets = [{
+                node_status: {
+                    origin_block: 'origin', head_block: 10, head_block_hash: 'majority-head',
+                    headVoteProof: proof(10, 'majority-head', leaderNames.slice(0, 4))
+                }
+            }]
+            // Conflict at #6 with parent #5: the common ancestor #5 is below
+            // the durable floor #7, so the rejoin must be refused.
+            p2p.maybeRollback({ height: 6, phash: 'h5', hash: 'majority-6' })
+            await wait(40)
+            const refused = events.find(e => e.name === 'chain-rollback-refused')
+            assert.ok(refused, 'the rejoin must emit chain-rollback-refused')
+            assert.strictEqual(refused.payload.reason, 'below-local-finality-floor')
+            assert.strictEqual(refused.payload.ancestor, 5)
+            assert.strictEqual(refused.payload.localFinality.height, 7)
+            assert.strictEqual(refused.payload.localFinality.source, 'local-finalized')
+            assert.strictEqual(refused.payload.localFinality.durable, true)
+            assert.strictEqual(calls.some(c => /^truncate-blocks:/.test(c)), false,
+                'a refused rejoin must not truncate anything')
+
+            // A lower durable floor (#5) leaves #6..#8 as a recovery tail. The
+            // same rejoin may now discard only that tail, never #5.
+            await db.collection('consensusFinality').updateOne(
+                { _id: 0 }, { $set: { height: 5, hash: 'h5' } })
+            realConsensus._localFinalizedHeight = null
+            realConsensus._localFinalizedHash = null
+            realConsensus._durableFinality = false
+            realConsensus._finalityTail = Promise.resolve()
+            const loaded5 = await realConsensus.loadLocalFinality(db)
+            assert.strictEqual(loaded5.verified, true)
+            assert.strictEqual(realConsensus.localFinality().height, 5)
+
+            calls.length = 0
+            events.length = 0
+            p2p._rollbackPending = false
+            p2p.maybeRollback({ height: 7, phash: 'h6', hash: 'majority-7' })
+            await wait(200)
+            assert.ok(events.some(e => e.name === 'chain-rollback'),
+                'the reorg above the durable floor must proceed')
+            assert.strictEqual(events.some(e => e.name === 'chain-rollback-refused'), false)
+            assert.ok(calls.includes('truncate-blocks:6'),
+                'the recovered tail must be truncated at the common ancestor #6')
+            assert.ok(!calls.includes('truncate-blocks:5'),
+                'the locally finalized #5 must never be truncated')
+            assert.ok(calls.some(c => c === 'rebuild:6/6'))
+        } finally {
+            global.consensus = prevConsensus
+            p2p.sockets = []
+            delete global.db
         }
     })
 

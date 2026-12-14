@@ -30,6 +30,7 @@ const tests = [
     'ff-eligible-votes.js',
     'eligibility-live-history.js',
     'consensus-endpoints.js',
+    'count-endpoint.js',
     'schedule-endpoint.js',
     'block-rank.js',
     'schedule-persist.js',
@@ -40,6 +41,8 @@ const tests = [
     'poss-block-prune.js',
     'block-apply-serialization.js',
     'block-apply-bson-retry.js',
+    'block-apply-partial-flush-bson.js',
+    'block-apply-partial-flush-mongo.js',
     'jail-determinism.js',
     'jail-checkpoint.js',
     'jail-checkpoint-monotonic.js',
@@ -88,7 +91,11 @@ for (const t of selected) {
     console.log('\n==> running ' + t)
     const res = spawnSync(process.execPath, [path.join(__dirname, t)], {
         stdio: 'inherit',
-        timeout: 60000
+        // 60s was not enough for the express-loading audit-fixes suite under
+        // host I/O pressure (a transient ETIMEDOUT, while the suite passes
+        // standalone in <1s). 120s keeps a genuine hang bounded but removes
+        // that flake from an otherwise green run.
+        timeout: 120000
     })
     if (res.status !== 0) {
         failed++

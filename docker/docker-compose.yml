@@ -23,7 +23,11 @@ services:
       - $HOME/avalon/logs:/data/avalon/log
       - $HOME/avalon/blocks:/data/avalon/blocks
 
-    #restart: on-failure
+    # R42 defense in depth: a fatal uncaught exception exits non-zero and the
+    # supervisor restarts the node. `on-failure` does not restart after a clean
+    # operator stop. The testnet drill compose files intentionally omit this:
+    # G5/G10/G11/G12/G13 stop or kill containers as part of the test.
+    restart: on-failure
 
     environment:
         # ports configuration

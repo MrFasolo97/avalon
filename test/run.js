@@ -75,6 +75,7 @@ const tests = [
     'p2p-malformed-messages.js',
     'ff-fetch-relay-budget.js',
     'query-block-errors.js',
+    'http-r49.js',
     'image-sharp.js'
 ]
 

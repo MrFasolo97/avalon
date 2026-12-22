@@ -71,6 +71,7 @@ const tests = [
     'vote-proof-wiring.js',
     'force-finalize-relay.js',
     'ff-message-validation.js',
+    'p2p-malformed-messages.js',
     'ff-fetch-relay-budget.js',
     'query-block-errors.js',
     'image-sharp.js'

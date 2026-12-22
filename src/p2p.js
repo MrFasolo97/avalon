@@ -15,7 +15,13 @@ const max_recover_attempts = 25
 // How long a single QUERY_BLOCK may stay unanswered before recovery rewinds to
 // the real head and asks again. Generous enough for a slow/rate-limited peer,
 // short enough that a lost reply does not strand the node behind for good.
-const RECOVER_BLOCK_TIMEOUT = 15000
+const RECOVER_BLOCK_TIMEOUT = parseInt(
+    process.env.P2P_RECOVER_BLOCK_TIMEOUT || '15000', 10) || 15000
+// R43: a peer that ignores this many block requests is no longer trusted as a
+// head hint and is disconnected. This prevents one silent peer from keeping a
+// recovery loop alive forever.
+const MAX_PEER_BLOCK_MISSES = parseInt(
+    process.env.P2P_BLOCK_MISS_LIMIT || '3', 10) || 3
 // R19: unsolicited NEW_BLOCKs are accepted only for head+1 (see handleNewBlock);
 // the old head+16 window is gone. Anything further ahead simply arrives again as
 // head+1 once we apply the intermediate blocks.
@@ -148,6 +154,128 @@ let p2p = {
         try { return blocks.isOpen ? (blocks.read(height).hash || null) : null }
         catch (e) { return null }
     },
+    // R43: `head_block` in a NODE_STATUS is only a hint until backed by a valid
+    // block. A peer cannot have produced more than one block per blockTime since
+    // our last valid block, so an announced height far beyond that elapsed-time
+    // budget is rejected before it can start recovery or stop mining.
+    isPeerHeadPlausible: (status, now = Date.now()) => {
+        if (!status || status.origin_block !== config.originHash) return false
+        if (!Number.isInteger(status.head_block) || status.head_block < 0) return false
+        const head = chain.getLatestBlock()
+        if (!head || !Number.isInteger(head._id)) return false
+        if (status.head_block <= head._id) return true
+        const headTs = Number(head.timestamp)
+        // Older/unit-test chain snapshots may omit the timestamp; keep the
+        // previous behaviour there instead of inventing a bound.
+        if (!Number.isFinite(headTs)) return true
+        const blockTime = Math.max(1, Number(config.blockTime) || 1)
+        const elapsed = Math.max(0, now - headTs)
+        // Allow a small margin for timestamp drift and missed slots.
+        const margin = Math.max(2, Number(config.leaders) || 0)
+        const maxAhead = Math.floor(elapsed / blockTime) + margin
+        return status.head_block <= head._id + maxAhead
+    },
+    // R43: `pending_head` is advertised in the same untrusted status. A peer can
+    // only have a candidate for its own head+1, never an arbitrary height; keep
+    // it from making minerWorker yield during the post-catch-up grace window.
+    isPeerPendingHeadPlausible: (status, now = Date.now()) => {
+        if (!p2p.isPeerHeadPlausible(status, now)) return false
+        if (status.pending_head === undefined || status.pending_head === null)
+            return true
+        if (!Number.isInteger(status.pending_head) || status.pending_head < 0)
+            return false
+        if (status.pending_head > status.head_block + 1) return false
+        return p2p.isPeerHeadPlausible(Object.assign({}, status, {
+            head_block: status.pending_head
+        }), now)
+    },
+    // R43: per-peer answer accounting for QUERY_BLOCK. The global pending map
+    // says which height is outstanding; these entries say which peer ignored it.
+    noteBlockRequest: (ws, height, now = Date.now()) => {
+        if (!ws || !Number.isInteger(height)) return
+        if (!ws.blockRequests) ws.blockRequests = new Map()
+        ws.blockRequests.set(height, now)
+    },
+    noteBlockReply: (ws, height) => {
+        if (!ws) return
+        if (ws.blockRequests && Number.isInteger(height)) {
+            const had = ws.blockRequests.delete(height)
+            if (had) {
+                ws.blockMisses = 0
+                ws.lastBlockReplyAt = Date.now()
+            }
+        }
+    },
+    expirePeerBlockRequests: (now = Date.now()) => {
+        const sockets = (p2p.sockets || []).slice()
+        for (let i = 0; i < sockets.length; i++) {
+            const ws = sockets[i]
+            if (!ws || !ws.blockRequests || ws.blockRequests.size === 0) continue
+            let expired = false
+            for (const [height, sentAt] of Array.from(ws.blockRequests.entries())) {
+                if (now - sentAt < RECOVER_BLOCK_TIMEOUT) continue
+                ws.blockRequests.delete(height)
+                expired = true
+                ws.blockMisses = (ws.blockMisses || 0) + 1
+                logr.debug('Peer missed QUERY_BLOCK #' + height
+                    + ' (' + ws.blockMisses + '/' + MAX_PEER_BLOCK_MISSES + ')')
+                if (ws.blockMisses >= MAX_PEER_BLOCK_MISSES) {
+                    ws.unreliableHead = true
+                    logr.warn('Peer missed ' + ws.blockMisses
+                        + ' block requests without a reply; isolating peer')
+                    try { if (typeof ws.close === 'function') ws.close() } catch (e) {}
+                    p2p.closeConnection(ws)
+                    break
+                }
+            }
+            if (expired && ws.blockRequests.size === 0) continue
+        }
+    },
+    // R43: when a peer claims to be ahead we first ask for head+1 WITHOUT
+    // setting `recovering`. Mining/voting continue until a valid block proves
+    // the peer really holds the next height; that block's apply path then
+    // calls recover() and enters normal catch-up.
+    probeAhead: () => {
+        if (p2p.recovering) return false
+        const now = Date.now()
+        p2p.expirePeerBlockRequests(now)
+        const headBlock = chain.getLatestBlock()
+        if (!headBlock || !Number.isInteger(headBlock._id)) return false
+        const head = headBlock._id
+        const aheadPeers = []
+        for (let i = 0; i < p2p.sockets.length; i++) {
+            const ws = p2p.sockets[i]
+            if (!ws || !ws.node_status) continue
+            if (!p2p.isPeerHeadPlausible(ws.node_status, now)) continue
+            if (ws.node_status.head_block > head) aheadPeers.push(ws)
+        }
+        if (aheadPeers.length === 0) return false
+        const next = head + 1
+        const pendingAt = p2p.pendingRequests ? p2p.pendingRequests.get(next) : null
+        if (pendingAt) {
+            if (now - pendingAt < RECOVER_BLOCK_TIMEOUT) return true
+            p2p.clearPendingRequest(next)
+            p2p.recoveringBlocks = (p2p.recoveringBlocks || []).filter(h => h !== next)
+        }
+        if (p2p.isApplying(next)) return true
+        secureShuffle(aheadPeers)
+        const targets = aheadPeers.slice(0, Math.min(3, aheadPeers.length))
+        p2p.markPendingRequest(next)
+        if (!p2p.recoveringBlocks) p2p.recoveringBlocks = []
+        p2p.recoveringBlocks.push(next)
+        for (let i = 0; i < targets.length; i++) {
+            const ch = targets[i]
+            setTimeout(() => {
+                try {
+                    p2p.noteBlockRequest(ch, next)
+                    p2p.sendJSON(ch, {t: MessageType.QUERY_BLOCK, d: next})
+                } catch(e){}
+            }, i * 25)
+        }
+        logr.debug('Probing next block #' + next + ' from ' + targets.length
+            + ' peer(s) claiming a higher head (local #' + head + ')')
+        return true
+    },
     init: () => {
         p2p.generateNodeId()
         let server = new WebSocket.Server({host:p2p_host, port: p2p_port, maxPayload: 10 * 1024 * 1024})
@@ -155,7 +283,7 @@ let p2p = {
         logr.info('Listening websocket p2p port on: ' + p2p_port)
         logr.info('Version:',version)
         setTimeout(() => {
-            p2p.recover()
+            p2p.refresh(true)
             setInterval(() => p2p.refresh(), replay_interval)
             // Keep the peers' head_block fresh: node_status is otherwise only
             // updated at handshake, so `refresh()`/recovery would compare against
@@ -495,6 +623,18 @@ let p2p = {
                             ws.close()
                             return
                         }
+                        // R43: a signed status is still only an unauthenticated
+                        // claim about another node's head. Reject heights that
+                        // cannot exist given the time since our last valid block.
+                        if (!p2p.isPeerHeadPlausible(message.d)
+                        || !p2p.isPeerPendingHeadPlausible(message.d)) {
+                            logr.warn('Peer announced implausible head block #'
+                                + String(message.d.head_block) + ' (local #'
+                                + chain.getLatestBlock()._id + '), disconnecting')
+                            malformed('implausible head block')
+                            p2p.closeConnection(ws)
+                            return
+                        }
 
                         for (let i = 0; i < p2p.sockets.length; i++)
                             if (i !== p2p.sockets.indexOf(ws)
@@ -558,6 +698,7 @@ let p2p = {
                     if (typeof message.d !== 'object' || Array.isArray(message.d)
                 || !Number.isInteger(message.d._id))
                         return malformed('invalid BLOCK payload')
+                    p2p.noteBlockReply(ws, message.d._id)
                     if (!p2p.recoveringBlocks.includes(message.d._id)) return
                     // R18: clear the timestamp for THIS height only. Clearing a
                     // single shared slot here is what masked the stall of an earlier
@@ -580,7 +721,9 @@ let p2p = {
                         p2p.addRecursive(message.d)
                     } else {
                         p2p.recoveredBlocks[message.d._id] = message.d
-                        p2p.recover()
+                        // R43: a stale reply to an old probe is not evidence that
+                        // this node is behind; never turn it into a recovery.
+                        if (p2p.recovering) p2p.recover()
                     }
                     break
 
@@ -832,6 +975,7 @@ let p2p = {
     },
     recover: () => {
         if (!p2p.sockets || p2p.sockets.length === 0) return
+        p2p.expirePeerBlockRequests()
         // Re-entrancy guard from the rate-limit resilience fix: `recover()`
         // re-schedules itself after the staggered QUERY_BLOCK batch, so a
         // second entry while a batch is in flight would queue duplicates.
@@ -919,6 +1063,7 @@ let p2p = {
         for (let i = 0; i < p2p.sockets.length; i++)
             if (p2p.sockets[i].node_status 
             && p2p.sockets[i].node_status.head_block > chain.getLatestBlock()._id
+            && p2p.isPeerHeadPlausible(p2p.sockets[i].node_status)
             && p2p.sockets[i].node_status.origin_block === config.originHash)
                 peersAhead.push(p2p.sockets[i])
 
@@ -977,7 +1122,10 @@ let p2p = {
             // Space requests to avoid tripping the per-socket rate limit
             champions.forEach((ch, idx) => {
                 setTimeout(() => {
-                    try { p2p.sendJSON(ch, {t: MessageType.QUERY_BLOCK, d: next}) } catch(e){}
+                    try {
+                        p2p.noteBlockRequest(ch, next)
+                        p2p.sendJSON(ch, {t: MessageType.QUERY_BLOCK, d: next})
+                    } catch(e){}
                 }, idx * 25)
             })
             if (!p2p.recoveringBlocks) p2p.recoveringBlocks = []
@@ -1070,6 +1218,7 @@ let p2p = {
         return oldest
     },
     refresh: (force = false) => {
+        p2p.expirePeerBlockRequests()
         // A recovery that is merely slow still owns the catch-up; but one that
         // has stalled (ANY pending request older than RECOVER_BLOCK_TIMEOUT)
         // must NOT block this watchdog, otherwise a single lost reply keeps the
@@ -1127,19 +1276,28 @@ let p2p = {
         // recovered and the whole chain stayed frozen behind it.
         const stalled = (Date.now() - (p2p.headChangedAt || Date.now())) > 4 * config.blockTime
         let catchUpStarted = false
-        for (let i = 0; i < p2p.sockets.length; i++)
-            if (p2p.sockets[i].node_status
-            && p2p.sockets[i].node_status.origin_block === config.originHash) {
-                const ahead = p2p.sockets[i].node_status.head_block
-                if (ahead > head + 10 || (ahead > head && stalled)) {
-                    logr.info('Catching up with network, head block: ' + ahead
-                        + (ahead > head + 10 ? '' : ' (local head stalled at ' + head + ')'))
-                    p2p.recovering = head
-                    p2p.recover()
-                    catchUpStarted = true
-                    break
-                }
+        for (let i = 0; i < p2p.sockets.length; i++) {
+            const ws = p2p.sockets[i]
+            const status = ws && ws.node_status
+            if (!status || status.origin_block !== config.originHash) continue
+            if (!p2p.isPeerHeadPlausible(status)) continue
+            const ahead = status.head_block
+            if (!(ahead > head + 10 || (ahead > head && stalled))) continue
+            if (p2p.recovering) {
+                logr.info('Catching up with network, head block: ' + ahead
+                    + (ahead > head + 10 ? '' : ' (local head stalled at ' + head + ')'))
+                p2p.recover()
+                catchUpStarted = true
+            } else {
+                // R43: an announced height is only a hint. Probe head+1
+                // without setting `recovering`, so mining and voting keep
+                // running until a valid block proves the peer is really ahead.
+                logr.debug('Peer head hint #' + ahead + ' (local #' + head
+                    + '): probing next block before stopping production')
+                p2p.probeAhead()
             }
+            break
+        }
         // R30: clear a stale `recovering` marker when there is nothing left to
         // catch up on.
         //
@@ -1171,6 +1329,7 @@ let p2p = {
     // is exactly what the peer will sign, so the reply verifies.
     refreshStatuses: () => {
         const now = Date.now()
+        p2p.expirePeerBlockRequests(now)
         for (let i = 0; i < p2p.sockets.length; i++) {
             const ws = p2p.sockets[i]
             if (!ws.challengeHash) continue
@@ -2122,6 +2281,13 @@ let p2p = {
                 daoMaster.resetID()
                 p2p.recoveredBlocks = {}
                 p2p.recoveringBlocks = []
+                // R43: a failed probe is not evidence that we are behind a
+                // real peer. Do not turn it into a recovery that stops mining.
+                if (!p2p.recovering) {
+                    p2p.recoverAttempt = 0
+                    p2p.pendingRequests = null
+                    return
+                }
                 p2p.recoverAttempt++
                 if (p2p.recoverAttempt > max_recover_attempts) {
                     logr.error('Error Replay', newBlock._id)

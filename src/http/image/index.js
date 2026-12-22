@@ -70,7 +70,7 @@ module.exports = {
             }
 
             // If not look for image url and fetch
-            db.collection('accounts').findOne({ name: req.params.name }).then(account => {
+            return db.collection('accounts').findOne({ name: req.params.name }).then(account => {
                 if (!account) return res.status(404).send({error: 'username does not exist'})
                 // todo return default avatar if no avatar url in metadata
                 let isDefault = false
@@ -80,13 +80,15 @@ module.exports = {
                     imageUrl = DEFAULT_AVATAR
                 } else {
                     imageUrl = account.json.profile.avatar
-                    if (!imageUrl.startsWith('http')) {
+                    // R49: profile metadata is untrusted text. A numeric/object
+                    // avatar must not throw on .startsWith(); use the default.
+                    if (typeof imageUrl !== 'string' || !imageUrl.startsWith('http')) {
                         isDefault = true
                         imageUrl = DEFAULT_AVATAR
                     }
                 }
 
-                fetchAndRespondImage(imageUrl,res,AVATAR_WIDTH[size],AVATAR_WIDTH[size],(imgJson) => {
+                return fetchAndRespondImage(imageUrl,res,AVATAR_WIDTH[size],AVATAR_WIDTH[size],(imgJson) => {
                     if (isDefault) {
                         const key = 'default_'+size
                         if (!imageCache.avatar[key])
@@ -118,15 +120,17 @@ module.exports = {
                 imageCache.cover[req.params.name].t = new Date().getTime()
                 return imageResponse(res,Buffer.from(imageCache.cover[req.params.name].d))
             }
-            db.collection('accounts').findOne({ name: req.params.name }).then(account => {
+            return db.collection('accounts').findOne({ name: req.params.name }).then(account => {
                 if (!account) return res.status(404).send({error: 'username does not exist'})
                 if (!account.json || !account.json.profile || !account.json.profile.cover_image)
                     return res.status(404).send({error: 'cover image url not available'})
                 const imageUrl = account.json.profile.cover_image
-                if (!imageUrl.startsWith('http'))
+                // R49: a numeric/unexpected cover_image must be rejected as an
+                // invalid URL rather than throwing inside the promise handler.
+                if (typeof imageUrl !== 'string' || !imageUrl.startsWith('http'))
                     return res.status(404).send({error: 'invalid cover image url'})
 
-                fetchAndRespondImage(imageUrl,res,2048,512,(imgJson) => {
+                return fetchAndRespondImage(imageUrl,res,2048,512,(imgJson) => {
                     if (imageCacheBytes < CACHE_SIZE) {
                         const entry = { t: new Date().getTime(), d: imgJson }
                         imageCache.cover[req.params.name] = entry
@@ -225,7 +229,8 @@ async function fetchAndRespondImage(imageUrl,res,width,height,cacher,redirectsRe
         await cacher(await img.toJSON())
     } catch (e) {
         logr.debug(e)
-        res.status(500).send({error: 'errored while retrieving avatar'})
+        if (!res.headersSent)
+            res.status(500).send({error: 'errored while retrieving avatar'})
     }
 }
 

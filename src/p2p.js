@@ -394,294 +394,355 @@ let p2p = {
             return false
         }
         ws.on('message', (data) => {
-            let message
-            try {
-                message = JSON.parse(data)
-            } catch(e) {
-                logr.warn('P2P received non-JSON, doing nothing ;)')
+            const malformed = (reason, code) => {
+                logr.warn('P2P malformed message: ' + reason + ' — disconnecting peer')
+                try { ws.close(code || 1002, 'malformed message') } catch (e) {}
             }
-            if (!message || typeof message.t === 'undefined') return
-            if (!message.d) return
-            if (ws.isRateLimited(message.t)) return ws.close()
-            // logr.debug('P2P-IN '+message.t)
-            
-            switch (message.t) {
-            case MessageType.QUERY_NODE_STATUS:
-                // a peer is requesting our node status
-                if (typeof message.d !== 'object'
-                || typeof message.d.nodeId !== 'string'
-                || typeof message.d.random !== 'string')
-                    return
-                let wsNodeId = message.d.nodeId
-                if (wsNodeId === p2p.nodeId.pub) {
-                    logr.warn('Peer disconnected: same P2P ID')
-                    ws.close()
-                    return
-                }
-
-                // Preserve the rest of the recorded status: replacing it outright
-                // dropped head_block/origin_block, so a periodic status probe left
-                // the peer invisible to refresh()/recover() (no origin_block).
-                let knownStatus = p2p.sockets[p2p.sockets.indexOf(ws)].node_status
-                if (!knownStatus) knownStatus = {}
-                knownStatus.nodeId = message.d.nodeId
-                p2p.sockets[p2p.sockets.indexOf(ws)].node_status = knownStatus
-
-                let sign = secp256k1.ecdsaSign(Buffer.from(message.d.random, 'hex'), bs58.decode(p2p.nodeId.priv))
-                sign = bs58.encode(sign.signature)
-
-                let d = {
-                    origin_block: config.originHash,
-                    head_block: chain.getLatestBlock()._id,
-                    head_block_hash: chain.getLatestBlock().hash,
-                    previous_block_hash: chain.getLatestBlock().phash,
-                    pending_head: p2p.pendingHead(),
-                    // Transferable COMMIT proof for our head: finality evidence
-                    // a diverged peer can verify before considering a rollback.
-                    headVoteProof: consensus.getVoteProof
-                        ? consensus.getVoteProof(chain.getLatestBlock()._id, chain.getLatestBlock().hash)
-                        : [],
-                    nodeId: p2p.nodeId.pub,
-                    version: version,
-                    commit: commitHash,
-                    sign: sign
-                }
-                p2p.sendJSON(ws, {t: MessageType.NODE_STATUS, d:d})
-                break
-
-            case MessageType.NODE_STATUS:
-                // we received a peer node status
-                if (typeof message.d !== 'object' || typeof message.d.sign !== 'string') break
-                let nodeId = p2p.sockets[p2p.sockets.indexOf(ws)].node_status.nodeId
-                if (!message.d.nodeId || message.d.nodeId !== nodeId)
-                    return
-                let challengeHash = p2p.sockets[p2p.sockets.indexOf(ws)].challengeHash
-                if (!challengeHash)
-                    return
-                if (message.d.origin_block !== config.originHash) {
-                    logr.debug('Different chain id, disconnecting')
-                    return ws.close()
-                }
+            const handlerError = (error) => {
+                logr.error('P2P message handler error: '
+                    + (error && error.stack ? error.stack : error))
+                try { ws.close(1011, 'message handler error') } catch (e) {}
+            }
+            try {
+                let message
                 try {
-                    let isValidSignature = secp256k1.ecdsaVerify(
-                        bs58.decode(message.d.sign),
-                        Buffer.from(challengeHash, 'hex'),
-                        bs58.decode(nodeId))
-                    if (!isValidSignature) {
-                        logr.warn('Wrong NODE_STATUS signature, disconnecting')
+                    message = JSON.parse(data)
+                } catch(e) {
+                    return malformed('non-JSON')
+                }
+                if (!message || typeof message !== 'object' || Array.isArray(message)
+                || typeof message.t !== 'number' || !Number.isInteger(message.t))
+                    return malformed('missing or invalid type')
+                if (message.d === undefined || message.d === null)
+                    return malformed('missing payload')
+                if (ws.isRateLimited(message.t)) return ws.close()
+                // logr.debug('P2P-IN '+message.t)
+
+                switch (message.t) {
+                case MessageType.QUERY_NODE_STATUS:
+                    // a peer is requesting our node status
+                    if (typeof message.d !== 'object' || Array.isArray(message.d)
+                    || typeof message.d.nodeId !== 'string'
+                    || typeof message.d.random !== 'string')
+                        return malformed('invalid QUERY_NODE_STATUS')
+                    if (!/^[0-9a-fA-F]{64}$/.test(message.d.random))
+                        return malformed('QUERY_NODE_STATUS random must be exactly 32 bytes')
+                    let wsNodeId = message.d.nodeId
+                    if (wsNodeId === p2p.nodeId.pub) {
+                        logr.warn('Peer disconnected: same P2P ID')
                         ws.close()
                         return
                     }
 
-                    for (let i = 0; i < p2p.sockets.length; i++)
-                        if (i !== p2p.sockets.indexOf(ws)
-                        && p2p.sockets[i].node_status
-                        && p2p.sockets[i].node_status.nodeId === nodeId) {
-                            logr.debug('Peer disconnected because duplicate connections')
-                            p2p.sockets[i].close()
-                        }
+                    // Preserve the rest of the recorded status: replacing it outright
+                    // dropped head_block/origin_block, so a periodic status probe left
+                    // the peer invisible to refresh()/recover() (no origin_block).
+                    const statusSocket = p2p.sockets[p2p.sockets.indexOf(ws)]
+                    if (!statusSocket) return malformed('unknown socket')
+                    let knownStatus = statusSocket.node_status
+                    if (!knownStatus) knownStatus = {}
+                    knownStatus.nodeId = message.d.nodeId
+                    statusSocket.node_status = knownStatus
 
-                    clearTimeout(p2p.sockets[p2p.sockets.indexOf(ws)].pendingDisconnect)
-                    delete message.d.sign
-                    p2p.sockets[p2p.sockets.indexOf(ws)].node_status = message.d
-                    p2p.sockets[p2p.sockets.indexOf(ws)].lastStatusAt = Date.now()
-                } catch (error) {
-                    logr.error('Error during NODE_STATUS verification', error)
-                }
+                    let sign = secp256k1.ecdsaSign(Buffer.from(message.d.random, 'hex'), bs58.decode(p2p.nodeId.priv))
+                    sign = bs58.encode(sign.signature)
 
-                break
-
-            case MessageType.QUERY_BLOCK:
-                // a peer wants to see the data in one of our stored blocks
-                const blockId = parseInt(message.d, 10)
-                if (isNaN(blockId) || blockId < 0) break
-                if (blocks.isOpen) {
-                    let block = {}
-                    try {
-                        block = blocks.read(blockId)
-                    } catch (e) {
-                        logr.debug('QUERY_BLOCK #' + blockId + ' not readable: ' + e.message)
-                        break
+                    let d = {
+                        origin_block: config.originHash,
+                        head_block: chain.getLatestBlock()._id,
+                        head_block_hash: chain.getLatestBlock().hash,
+                        previous_block_hash: chain.getLatestBlock().phash,
+                        pending_head: p2p.pendingHead(),
+                        // Transferable COMMIT proof for our head: finality evidence
+                        // a diverged peer can verify before considering a rollback.
+                        headVoteProof: consensus.getVoteProof
+                            ? consensus.getVoteProof(chain.getLatestBlock()._id, chain.getLatestBlock().hash)
+                            : [],
+                        nodeId: p2p.nodeId.pub,
+                        version: version,
+                        commit: commitHash,
+                        sign: sign
                     }
-                    p2p.sendJSON(ws, {t:MessageType.BLOCK, d:block})
-                } else
-                    db.collection('blocks').findOne({_id: blockId}).then(block => {
-                        if (!block) {
-                            logr.debug('QUERY_BLOCK #' + blockId + ' not found')
+                    p2p.sendJSON(ws, {t: MessageType.NODE_STATUS, d:d})
+                    break
+
+                case MessageType.NODE_STATUS:
+                    // we received a peer node status
+                    if (typeof message.d !== 'object' || Array.isArray(message.d)
+                    || typeof message.d.sign !== 'string')
+                        return malformed('invalid NODE_STATUS')
+                    const nodeSocket = p2p.sockets[p2p.sockets.indexOf(ws)]
+                    if (!nodeSocket || !nodeSocket.node_status
+                    || typeof nodeSocket.node_status.nodeId !== 'string')
+                        return malformed('NODE_STATUS before QUERY_NODE_STATUS')
+                    let nodeId = nodeSocket.node_status.nodeId
+                    if (typeof message.d.nodeId !== 'string' || message.d.nodeId !== nodeId)
+                        return malformed('NODE_STATUS nodeId mismatch')
+                    let challengeHash = nodeSocket.challengeHash
+                    if (!challengeHash)
+                        return malformed('NODE_STATUS before challenge')
+                    if (message.d.origin_block !== config.originHash) {
+                        logr.debug('Different chain id, disconnecting')
+                        return ws.close()
+                    }
+                    try {
+                        let isValidSignature = secp256k1.ecdsaVerify(
+                            bs58.decode(message.d.sign),
+                            Buffer.from(challengeHash, 'hex'),
+                            bs58.decode(nodeId))
+                        if (!isValidSignature) {
+                            logr.warn('Wrong NODE_STATUS signature, disconnecting')
+                            ws.close()
                             return
                         }
+
+                        for (let i = 0; i < p2p.sockets.length; i++)
+                            if (i !== p2p.sockets.indexOf(ws)
+                            && p2p.sockets[i].node_status
+                            && p2p.sockets[i].node_status.nodeId === nodeId) {
+                                logr.debug('Peer disconnected because duplicate connections')
+                                p2p.sockets[i].close()
+                            }
+
+                        clearTimeout(nodeSocket.pendingDisconnect)
+                        delete message.d.sign
+                        nodeSocket.node_status = message.d
+                        nodeSocket.lastStatusAt = Date.now()
+                    } catch (error) {
+                        logr.error('Error during NODE_STATUS verification', error)
+                        malformed('NODE_STATUS verification error')
+                    }
+
+                    break
+
+                case MessageType.QUERY_BLOCK:
+                    // a peer wants to see the data in one of our stored blocks
+                    if (typeof message.d !== 'string' && typeof message.d !== 'number')
+                        return malformed('invalid QUERY_BLOCK payload')
+                    const blockId = parseInt(message.d, 10)
+                    if (isNaN(blockId) || blockId < 0)
+                        return malformed('invalid QUERY_BLOCK height')
+                    if (blocks.isOpen) {
+                        let block = {}
+                        try {
+                            block = blocks.read(blockId)
+                        } catch (e) {
+                            logr.debug('QUERY_BLOCK #' + blockId + ' not readable: ' + e.message)
+                            break
+                        }
                         p2p.sendJSON(ws, {t:MessageType.BLOCK, d:block})
-                    }, err => {
+                    } else
+                        db.collection('blocks').findOne({_id: blockId}).then(block => {
+                            if (!block) {
+                                logr.debug('QUERY_BLOCK #' + blockId + ' not found')
+                                return
+                            }
+                            p2p.sendJSON(ws, {t:MessageType.BLOCK, d:block})
+                        }, err => {
                         // Never throw out of this async path: an uncaught
                         // exception here can take the node down, while the
                         // requester's recovery already retries a missing
                         // QUERY_BLOCK reply. Send nothing and log (throttled).
-                        const now = Date.now()
-                        if (!p2p._queryBlockErrorAt
+                            const now = Date.now()
+                            if (!p2p._queryBlockErrorAt
                         || now - p2p._queryBlockErrorAt >= QUERY_BLOCK_ERROR_LOG_MS) {
-                            p2p._queryBlockErrorAt = now
-                            logr.warn('QUERY_BLOCK #' + blockId + ' lookup failed: '
+                                p2p._queryBlockErrorAt = now
+                                logr.warn('QUERY_BLOCK #' + blockId + ' lookup failed: '
                                 + (err.message || err) + ' (not sending a block)')
-                        }
-                    })
-                break
+                            }
+                        })
+                    break
 
-            case MessageType.BLOCK:
+                case MessageType.BLOCK:
                 // a peer sends us a block we requested with QUERY_BLOCK
-                if (!message.d._id || !p2p.recoveringBlocks.includes(message.d._id)) return
-                // R18: clear the timestamp for THIS height only. Clearing a
-                // single shared slot here is what masked the stall of an earlier
-                // height whenever a later reply arrived.
-                p2p.clearPendingRequest(message.d._id)
-                for (let i = 0; i < p2p.recoveringBlocks.length; i++)
-                    if (p2p.recoveringBlocks[i] === message.d._id) {
-                        p2p.recoveringBlocks.splice(i, 1)
-                        break
-                    }
+                    if (typeof message.d !== 'object' || Array.isArray(message.d)
+                || !Number.isInteger(message.d._id))
+                        return malformed('invalid BLOCK payload')
+                    if (!p2p.recoveringBlocks.includes(message.d._id)) return
+                    // R18: clear the timestamp for THIS height only. Clearing a
+                    // single shared slot here is what masked the stall of an earlier
+                    // height whenever a later reply arrived.
+                    p2p.clearPendingRequest(message.d._id)
+                    for (let i = 0; i < p2p.recoveringBlocks.length; i++)
+                        if (p2p.recoveringBlocks[i] === message.d._id) {
+                            p2p.recoveringBlocks.splice(i, 1)
+                            break
+                        }
                             
-                if (chain.getLatestBlock()._id+1 === message.d._id) {
+                    if (chain.getLatestBlock()._id+1 === message.d._id) {
                     // R37: one copy of head+1 is already in the serial apply
                     // queue. Queueing every duplicate reply is what produced the
                     // burst of `invalid index` / "Ignoring duplicate" lines when a
                     // stuck queue finally moved. The pending marker was already
                     // cleared above, so a failed apply still triggers its own
                     // retry.
-                    if (p2p.isApplying(message.d._id)) break
-                    p2p.addRecursive(message.d)
-                } else {
-                    p2p.recoveredBlocks[message.d._id] = message.d
-                    p2p.recover()
-                }
-                break
+                        if (p2p.isApplying(message.d._id)) break
+                        p2p.addRecursive(message.d)
+                    } else {
+                        p2p.recoveredBlocks[message.d._id] = message.d
+                        p2p.recover()
+                    }
+                    break
 
-            case MessageType.NEW_BLOCK:
-                p2p.handleNewBlock(ws, message)
-                break
+                case MessageType.NEW_BLOCK:
+                    if (typeof message.d !== 'object' || Array.isArray(message.d))
+                        return malformed('invalid NEW_BLOCK payload')
+                    p2p.handleNewBlock(ws, message)
+                    break
                 
-            case MessageType.NEW_TX:
+                case MessageType.NEW_TX:
                 // we received a new transaction from a peer
-                if (p2p.recovering) return
-                let tx = message.d
+                    if (p2p.recovering) return
+                    if (typeof message.d !== 'object' || Array.isArray(message.d))
+                        return malformed('invalid NEW_TX payload')
+                    let tx = message.d
+                    if (!Number.isInteger(tx.type)) return malformed('invalid tx type')
 
-                // if the pool is already full, do nothing at all
-                if (transaction.isPoolFull())
-                    break
+                    // if the pool is already full, do nothing at all
+                    if (transaction.isPoolFull())
+                        break
 
-                // if its already in the mempool, it means we already handled it
-                if (transaction.isInPool(tx))
-                    break
+                    // if its already in the mempool, it means we already handled it
+                    if (transaction.isInPool(tx))
+                        break
                 
-                transaction.isValid(tx, new Date().getTime(), function(isValid) {
-                    if (isValid) {
-                        // if its valid we add it to mempool and broadcast it to our peers
-                        transaction.addToPool([tx])
-                        p2p.broadcast({t:5, d:tx})
-                    } 
-                    
-                })
-                break
+                    transaction.isValid(tx, new Date().getTime(), function(isValid, error) {
+                        try {
+                            if (isValid) {
+                            // if its valid we add to mempool and broadcast it to our peers
+                                transaction.addToPool([tx])
+                                p2p.broadcast({t:5, d:tx})
+                                return
+                            }
+                            if (error && /unknown transaction type|invalid tx type|forbidden transaction type/i.test(String(error)))
+                                malformed('invalid transaction: ' + error)
+                        } catch (e) {
+                            handlerError(e)
+                        }
+                    })
+                    break
 
-            case MessageType.BLOCK_CONF_ROUND:
+                case MessageType.BLOCK_CONF_ROUND:
                 // we are receiving a consensus round confirmation
                 // it should come from one of the elected leaders, so let's verify signature
-                if (p2p.recovering) return
-                if (!message.s || !message.s.s || !message.s.n) return
-                // Vote freshness: ±(consensusRounds+2)·blockTime instead of the old
-                // ±2·blockTime (plan §5.4). Consensus votes are not block content, so a
-                // wider window removes clock-skew-induced vote dropping without weakening
-                // anti-replay, which is provided by the `processed` signature dedupe below
-                // and by the per-(height, phase) distinct-signer counting.
-                const voteWindow = (config.consensusRounds + 2) * config.blockTime
-                if (!message.d || !Number.isFinite(message.d.ts) ||
-                    !Number.isInteger(message.d.ts) || message.d.ts <= 0 ||
-                    message.d.ts + voteWindow < new Date().getTime() ||
+                    if (p2p.recovering) return
+                    if (!message.s || typeof message.s !== 'object' || Array.isArray(message.s)
+                || typeof message.s.s !== 'string' || typeof message.s.n !== 'string')
+                        return malformed('invalid vote envelope')
+                    if (!message.d || typeof message.d !== 'object' || Array.isArray(message.d)
+                || !message.d.b || typeof message.d.b !== 'object')
+                        return malformed('invalid vote payload')
+                    // Vote freshness: ±(consensusRounds+2)·blockTime instead of the old
+                    // ±2·blockTime (plan §5.4). Consensus votes are not block content, so a
+                    // wider window removes clock-skew-induced vote dropping without weakening
+                    // anti-replay, which is provided by the `processed` signature dedupe below
+                    // and by the per-(height, phase) distinct-signer counting.
+                    const voteWindow = (config.consensusRounds + 2) * config.blockTime
+                    if (!Number.isFinite(message.d.ts)
+                || !Number.isInteger(message.d.ts) || message.d.ts <= 0)
+                        return malformed('invalid vote timestamp')
+                    if (message.d.ts + voteWindow < new Date().getTime() ||
                     message.d.ts - voteWindow > new Date().getTime()) return
 
-                logr.cons(message.s.n+' U-R'+message.d.r)
+                    logr.cons(message.s.n+' U-R'+message.d.r)
 
-                if (p2p.sockets[p2p.sockets.indexOf(ws)]) {
-                    if (!p2p.sockets[p2p.sockets.indexOf(ws)].sentUs)
-                        p2p.sockets[p2p.sockets.indexOf(ws)].sentUs = []
-                    p2p.sockets[p2p.sockets.indexOf(ws)].sentUs.push([message.s.s,new Date().getTime()])
-                }
-
-                const now = Date.now()
-                const blockTime2x = 2 * config.blockTime
-                consensus.processed = consensus.processed.filter(p => p[1] + blockTime2x >= now)
-                for (let i = 0; i < consensus.processed.length; i++)
-                    if (consensus.processed[i][0].s.s === message.s.s)
-                        return
-                consensus.processed.push([message, now])
-
-                consensus.verifySignature(message, function(isValid) {
-                    if (!isValid && !p2p.recovering) {
-                        logr.warn('Received wrong consensus signature', message)
-                        return
-                    }
-
-                    // bounce the message to peers
-                    p2p.broadcastNotSent(message)
-
-                    // always try to precommit in case its the first time we see it
-                    consensus.round(0, message.d.b, function(validationStep) {
-                        if (validationStep === -1) {
-                            // logr.trace('Ignored BLOCK_CONF_ROUND')
-                        } else if (validationStep === 0) {
-                            // block is being validated, we queue the message
-                            if (consensus.queue.length >= consensus.maxQueueSize)
-                                logr.warn('Consensus queue at capacity, dropping message')
-                            else
-                                consensus.queue.push(message)
-                            logr.debug('Added to queue')
-                        } else
-                            // process the message inside the consensus
-                            consensus.remoteRoundConfirm(message)
-                    })
-                })
-                break
-
-            case MessageType.FORCE_FINALIZE:
-                if (!message.s || !message.s.s || !message.s.n) break
-                // Verify signature before any dedup to prevent unauthenticated poison
-                consensus.verifySignature(message, function(isValid) {
-                    if (!isValid) {
-                        logr.warn('Received wrong FF signature from ' + message.s.n)
-                        return
-                    }
-                    // R40: the signature covers the whole message, including
-                    // `d.hashes`. Remember those hashes as "proposed at this
-                    // height"; an FF_FETCH relay may only carry hashes from this
-                    // set, never an arbitrary string supplied by a peer.
-                    p2p.noteForceFinalizeProposal(message)
-                    // R25: record the signature on the RECEIVING socket so
-                    // broadcastNotSent() can suppress the echo, exactly as the
-                    // BLOCK_CONF_ROUND branch above already does for t:6.
-                    //
-                    // Without this line `sentUs` stayed empty for proposals, so
-                    // broadcastNotSent() skipped nobody and relayed the proposal
-                    // to EVERY socket — including the one it just arrived on.
-                    // The peer then relayed it back, and the two ping-ponged the
-                    // same signed message forever: 23k-6k rate-limit hits per
-                    // second on the hub for 69 s during G12, mass socket
-                    // disconnects, re-handshakes and a repeated flood.
-                    //
-                    // R24 removed the 120 s signature cache because it also ate
-                    // legitimate RETRIES of a round (byte-identical messages).
-                    // This is the correct discriminator: the cache is about
-                    // RELAY, not about processing. A retry is still processed
-                    // and counted below; it is only not echoed back to the peer
-                    // it came from, which already has it.
                     if (p2p.sockets[p2p.sockets.indexOf(ws)]) {
                         if (!p2p.sockets[p2p.sockets.indexOf(ws)].sentUs)
                             p2p.sockets[p2p.sockets.indexOf(ws)].sentUs = []
-                        p2p.sockets[p2p.sockets.indexOf(ws)].sentUs.push([message.s.s, new Date().getTime()])
+                        p2p.sockets[p2p.sockets.indexOf(ws)].sentUs.push([message.s.s,new Date().getTime()])
                     }
-                    p2p.broadcastNotSent(message)
-                    consensus.handleForceFinalizeProposal(message)
-                })
-                break
 
-            case MessageType.FF_FETCH: {
+                    const now = Date.now()
+                    const blockTime2x = 2 * config.blockTime
+                    consensus.processed = consensus.processed.filter(p => p[1] + blockTime2x >= now)
+                    for (let i = 0; i < consensus.processed.length; i++)
+                        if (consensus.processed[i][0].s.s === message.s.s)
+                            return
+                    consensus.processed.push([message, now])
+
+                    consensus.verifySignature(message, function(isValid) {
+                        try {
+                            if (!isValid && !p2p.recovering) {
+                                logr.warn('Received wrong consensus signature', message)
+                                malformed('invalid consensus signature')
+                                return
+                            }
+
+                            // bounce the message to peers
+                            p2p.broadcastNotSent(message)
+
+                            // always try to precommit in case its the first time we see it
+                            consensus.round(0, message.d.b, function(validationStep) {
+                                if (validationStep === -1) {
+                                // logr.trace('Ignored BLOCK_CONF_ROUND')
+                                } else if (validationStep === 0) {
+                                // block is being validated, we queue the message
+                                    if (consensus.queue.length >= consensus.maxQueueSize)
+                                        logr.warn('Consensus queue at capacity, dropping message')
+                                    else
+                                        consensus.queue.push(message)
+                                    logr.debug('Added to queue')
+                                } else
+                                // process the message inside the consensus
+                                    consensus.remoteRoundConfirm(message)
+                            })
+                        } catch (e) {
+                            handlerError(e)
+                        }
+                    })
+                    break
+
+                case MessageType.FORCE_FINALIZE:
+                    if (!message.s || typeof message.s !== 'object' || Array.isArray(message.s)
+                || typeof message.s.s !== 'string' || typeof message.s.n !== 'string')
+                        return malformed('invalid FF envelope')
+                    if (!message.d || typeof message.d !== 'object' || Array.isArray(message.d))
+                        return malformed('invalid FF payload')
+                    // Verify signature before any dedup to prevent unauthenticated poison
+                    consensus.verifySignature(message, function(isValid) {
+                        try {
+                            if (!isValid) {
+                                logr.warn('Received wrong FF signature from ' + message.s.n)
+                                malformed('invalid FF signature')
+                                return
+                            }
+                            // R40: the signature covers the whole message, including
+                            // `d.hashes`. Remember those hashes as "proposed at this
+                            // height"; an FF_FETCH relay may only carry hashes from this
+                            // set, never an arbitrary string supplied by a peer.
+                            p2p.noteForceFinalizeProposal(message)
+                            // R25: record the signature on the RECEIVING socket so
+                            // broadcastNotSent() can suppress the echo, exactly as the
+                            // BLOCK_CONF_ROUND branch above already does for t:6.
+                            //
+                            // Without this line `sentUs` stayed empty for proposals, so
+                            // broadcastNotSent() skipped nobody and relayed the proposal
+                            // to EVERY socket — including the one it just arrived on.
+                            // The peer then relayed it back, and the two ping-ponged the
+                            // same signed message forever: 23k-6k rate-limit hits per
+                            // second on the hub for 69 s during G12, mass socket
+                            // disconnects, re-handshakes and a repeated flood.
+                            //
+                            // R24 removed the 120 s signature cache because it also ate
+                            // legitimate RETRIES of a round (byte-identical messages).
+                            // This is the correct discriminator: the cache is about
+                            // RELAY, not about processing. A retry is still processed
+                            // and counted below; it is only not echoed back to the peer
+                            // it came from, which already has it.
+                            if (p2p.sockets[p2p.sockets.indexOf(ws)]) {
+                                if (!p2p.sockets[p2p.sockets.indexOf(ws)].sentUs)
+                                    p2p.sockets[p2p.sockets.indexOf(ws)].sentUs = []
+                                p2p.sockets[p2p.sockets.indexOf(ws)].sentUs.push([message.s.s, new Date().getTime()])
+                            }
+                            p2p.broadcastNotSent(message)
+                            consensus.handleForceFinalizeProposal(message)
+                        } catch (e) {
+                            handlerError(e)
+                        }
+                    })
+                    break
+
+                case MessageType.FF_FETCH: {
                 // R33: validate before doing anything with the request.
                 //
                 // The handler used to check only `Number.isInteger(height)`, then
@@ -689,53 +750,52 @@ let p2p = {
                 // other socket. With no shape check and no rate limit
                 // (isRateLimited did not include t:8) one peer could drive the
                 // node: each inbound frame became up to N-1 outbound frames.
-                const req = p2p.validateForceFinalizeFetch(message.d)
-                if (!req) {
-                    logr.cons('FF_FETCH drop: malformed or irrelevant request')
-                    break
-                }
-                let ffServed = false
-                for (const ffHash of req.hashes) {
+                    const req = p2p.validateForceFinalizeFetch(message.d)
+                    if (!req)
+                        return malformed('invalid or irrelevant FF_FETCH')
+
+                    let ffServed = false
+                    for (const ffHash of req.hashes) {
                     // A candidate may live only in the FF proposal set: a node
                     // that received the proposal (or kept it after a restart)
                     // must still be able to serve it. Looking only at possBlocks
                     // made the fetch fail with "not held locally" while the
                     // candidate was in ffProposals, which could leave a halted
                     // chain split after a restart (G12).
-                    const found = consensus.ffBlockOf
-                        ? consensus.ffBlockOf(req.height, ffHash)
-                        : (consensus.findPossBlockByHash && consensus.findPossBlockByHash(ffHash)
-                            ? consensus.findPossBlockByHash(ffHash).block : null)
-                    if (found) {
-                        p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: found })
-                        ffServed = true
-                        continue
-                    }
-                    // Fall back to disk if we have it and it matches the height
-                    if (!blocks.isOpen) continue
-                    try {
-                        const fromDisk = blocks.read(req.height)
-                        if (fromDisk && fromDisk.hash === ffHash) {
-                            p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: fromDisk })
+                        const found = consensus.ffBlockOf
+                            ? consensus.ffBlockOf(req.height, ffHash)
+                            : (consensus.findPossBlockByHash && consensus.findPossBlockByHash(ffHash)
+                                ? consensus.findPossBlockByHash(ffHash).block : null)
+                        if (found) {
+                            p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: found })
                             ffServed = true
+                            continue
                         }
-                    } catch (e) {
+                        // Fall back to disk if we have it and it matches the height
+                        if (!blocks.isOpen) continue
+                        try {
+                            const fromDisk = blocks.read(req.height)
+                            if (fromDisk && fromDisk.hash === ffHash) {
+                                p2p.sendJSON(ws, { t: MessageType.FF_BLOCK, d: fromDisk })
+                                ffServed = true
+                            }
+                        } catch (e) {
                         // block not stored locally
+                        }
                     }
-                }
-                // R26: relay the request when we cannot serve it ourselves, so a
-                // candidate held by a sibling across the hub is still reachable.
-                // R33: only a request that passed validation is relayed, and the
-                // per-socket rate limit above bounds how often that can happen.
-                if (!ffServed && p2p.relayForceFinalizeFetch) {
-                    logr.cons('FF_FETCH relay ' + req.height
+                    // R26: relay the request when we cannot serve it ourselves, so a
+                    // candidate held by a sibling across the hub is still reachable.
+                    // R33: only a request that passed validation is relayed, and the
+                    // per-socket rate limit above bounds how often that can happen.
+                    if (!ffServed && p2p.relayForceFinalizeFetch) {
+                        logr.cons('FF_FETCH relay ' + req.height
                         + ' [' + req.hashes.map(h => String(h).substr(0, 8)).join(',') + ']: not held locally')
-                    p2p.relayForceFinalizeFetch(ws, { t: MessageType.FF_FETCH, d: req })
+                        p2p.relayForceFinalizeFetch(ws, { t: MessageType.FF_FETCH, d: req })
+                    }
+                    break
                 }
-                break
-            }
 
-            case MessageType.FF_BLOCK: {
+                case MessageType.FF_BLOCK: {
                 // R33: validate BEFORE forwarding, exactly as R17 now does for
                 // NEW_BLOCK.
                 //
@@ -745,25 +805,28 @@ let p2p = {
                 // fleet. The block itself was never checked on the way out, and
                 // t:9 was not rate limited either: a single peer could amplify
                 // unboundedly, repeating the R17 failure on a different type.
-                const verdict = p2p.validateForceFinalizeBlock(message.d)
-                if (!verdict.ok) {
-                    logr.cons('FF_BLOCK drop ' + String(message.d && message.d.hash).substr(0, 8)
-                        + ': ' + verdict.reason)
-                    break
-                }
-                if (p2p.relayForceFinalizeBlock) p2p.relayForceFinalizeBlock(ws, message)
-                if (p2p.recovering) {
+                    const verdict = p2p.validateForceFinalizeBlock(message.d)
+                    if (!verdict.ok)
+                        return malformed('invalid FF_BLOCK: ' + verdict.reason)
+
+                    if (p2p.relayForceFinalizeBlock) p2p.relayForceFinalizeBlock(ws, message)
+                    if (p2p.recovering) {
                     // If we are recovering, queue it as a recovered block if the
                     // height is useful; otherwise let normal recovery handle it.
-                    if (message.d._id > chain.getLatestBlock()._id)
-                        p2p.recoveredBlocks[message.d._id] = message.d
+                        if (message.d._id > chain.getLatestBlock()._id)
+                            p2p.recoveredBlocks[message.d._id] = message.d
+                        break
+                    }
+                    logr.cons('FF_BLOCK recv ' + String(message.d.hash).substr(0, 8)
+                    + ' at height ' + message.d._id)
+                    consensus.round(0, message.d)
                     break
                 }
-                logr.cons('FF_BLOCK recv ' + String(message.d.hash).substr(0, 8)
-                    + ' at height ' + message.d._id)
-                consensus.round(0, message.d)
-                break
-            }
+                default:
+                    return malformed('unknown message type ' + message.t)
+                }
+            } catch (error) {
+                handlerError(error)
             }
         })
     },

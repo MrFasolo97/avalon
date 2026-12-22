@@ -12,6 +12,68 @@ const globalLimiter = rateLimit({
     message: { error: 'too many requests' }
 })
 
+// R49: Express 4 does not await route handlers. On Node 24 an unhandled promise
+// rejection terminates the process, so every async/promise-returning route must
+// have a rejection handler. This wrapper is installed on the app before endpoint
+// modules register their routes and converts any failure into a 500 response.
+function handleRouteError(err, req, res, next) {
+    const message = err && err.message ? err.message : String(err)
+    try {
+        if (typeof logr !== 'undefined' && logr.error)
+            logr.error('HTTP request handler failed: ' + message
+                + (err && err.stack ? '\n' + err.stack : ''))
+    } catch (e) {}
+    if (res && res.headersSent) {
+        if (typeof next === 'function') next(err)
+        return
+    }
+    try {
+        if (res && typeof res.status === 'function')
+            res.status(500).send({ error: 'internal server error' })
+        else if (typeof next === 'function')
+            next(err)
+    } catch (e) {
+        try { if (typeof next === 'function') next(err) } catch (e2) {}
+    }
+}
+
+function asyncHandler(fn) {
+    if (typeof fn !== 'function' || fn.length >= 4) return fn
+    return function(req, res, next) {
+        let result
+        try {
+            result = fn.call(this, req, res, next)
+        } catch (err) {
+            handleRouteError(err, req, res, next)
+            return
+        }
+        if (result && typeof result.then === 'function')
+            result.then(undefined, err => handleRouteError(err, req, res, next))
+        return result
+    }
+}
+
+function wrapAppRoutes(app) {
+    const methods = ['get', 'post', 'put', 'patch', 'delete', 'all', 'use']
+    for (const method of methods) {
+        if (typeof app[method] !== 'function') continue
+        const original = app[method].bind(app)
+        app[method] = function(...args) {
+            // Preserve Express's app.get('setting') getter overload.
+            if (method === 'get' && args.length === 1) return original(...args)
+            const wrap = (arg) => Array.isArray(arg)
+                ? arg.map(wrap)
+                : (typeof arg === 'function' ? asyncHandler(arg) : arg)
+            return original(...args.map(wrap))
+        }
+    }
+    return app
+}
+
+function errorHandler(err, req, res, next) {
+    handleRouteError(err, req, res, next)
+}
+
 // Express accepts a hop count (number), a boolean, or a keyword / IP-list
 // string; anything else is parsed as an IP by proxy-addr and throws a cryptic
 // "invalid IP address" at startup, killing the node before it listens.
@@ -51,6 +113,9 @@ let http = {
         }))
         app.use(bodyParser.json({ limit: '1mb' }))
         app.use(globalLimiter)
+        // R49: wrap all endpoint handlers, including async functions and
+        // promise-returning handlers, before loading the endpoint modules.
+        wrapAppRoutes(app)
 
         // any folder in the /http/ folder is a different api endpoint
         let endpoints = fs.readdirSync(__dirname, { withFileTypes: true })
@@ -63,10 +128,15 @@ let http = {
             } catch (error) {
                 logr.error('Failed to load API endpoint /'+endpoints[i]+': '+error.message)
             }
-            
+
+        app.use(errorHandler)
         app.listen(http_port, http_host, () => logr.info('Listening http on port: ' + http_port))
     }
 }
 
 http.parseTrustProxy = parseTrustProxy
+http.asyncHandler = asyncHandler
+http.wrapAppRoutes = wrapAppRoutes
+http.errorHandler = errorHandler
+http.handleRouteError = handleRouteError
 module.exports = http

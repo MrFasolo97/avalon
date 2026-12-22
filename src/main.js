@@ -349,3 +349,40 @@ process.on('SIGINT', function() {
         }
     },1000)
 })
+
+// R42: last-resort handler for errors outside the P2P message try/catch.
+// Structured logging plus a controlled non-zero exit lets Docker/supervisor
+// restart the process (restart: on-failure in the production compose).
+let fatalHandling = false
+function handleFatalProcessError(kind, err, origin) {
+    if (fatalHandling) return
+    fatalHandling = true
+    const detail = {
+        event: kind,
+        message: err && err.message ? err.message : String(err),
+        stack: err && err.stack ? err.stack : null,
+        origin: origin || null,
+        pid: process.pid,
+        uptimeSeconds: Math.round(process.uptime())
+    }
+    try { logr.error('FATAL_PROCESS_ERROR ' + JSON.stringify(detail)) } catch (e) {}
+    try { if (typeof chain !== 'undefined' && chain) chain.shuttingDown = true } catch (e) {}
+    try {
+        if (typeof p2p !== 'undefined' && p2p && Array.isArray(p2p.sockets))
+            for (const ws of p2p.sockets)
+                try {
+                    if (ws && typeof ws.close === 'function')
+                        ws.close(1011, 'fatal process error')
+                } catch (e) {}
+    } catch (e) {}
+    try {
+        if (typeof blocks !== 'undefined' && blocks && blocks.isOpen
+        && typeof blocks.close === 'function') blocks.close()
+    } catch (e) {}
+    setTimeout(() => process.exit(1), 1000)
+}
+process.on('uncaughtException', (err, origin) => handleFatalProcessError('uncaughtException', err, origin))
+process.on('unhandledRejection', (reason) => {
+    const err = reason instanceof Error ? reason : new Error(String(reason))
+    handleFatalProcessError('unhandledRejection', err, 'unhandledRejection')
+})

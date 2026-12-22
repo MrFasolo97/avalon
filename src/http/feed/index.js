@@ -35,12 +35,18 @@ module.exports = {
          * @apiSuccess {Array} posts List of root posts authored by followed accounts continued
          */
         app.get('/feed/:username/:author/:link', (req, res) => {
-            db.collection('contents').findOne({
+            return db.collection('contents').findOne({
                 $and: [
                     { author: req.params.author },
                     { link: req.params.link }
                 ]
             }).then(content => {
+                // R49: the continuation post may not exist. Do not read
+                // content.ts (or any other field) from null; return an empty
+                // feed instead of rejecting the promise.
+                const ts = content && Number(content.ts)
+                if (!content || !Number.isFinite(ts))
+                    return res.send([])
                 return db.collection('accounts').findOne({ name: req.params.username }).then(account => {
                     if (!account || !account.follows)
                         res.send([])
@@ -49,7 +55,7 @@ module.exports = {
                             $and: [
                                 { author: { $in: account.follows } },
                                 { pa: null },
-                                { ts: { $lte: content.ts } }
+                                { ts: { $lte: ts } }
                             ]
                         }, { sort: { ts: -1 }, limit: 50 }).toArray().then(contents => res.send(contents), () => res.send([]))
                 }, () => res.send([]))

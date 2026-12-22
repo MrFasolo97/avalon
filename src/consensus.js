@@ -2201,45 +2201,65 @@ let consensus = {
         })
     },
     verifySignature: (message, cb) => {
-        if (!message || !message.s) {
-            cb(false)
-            return
-        }
-        let sign = message.s.s
-        let name = message.s.n
-        let sigVersion = message.s.v || 1
-        let tmpMess = cloneDeep(message)
-        delete tmpMess.s
-        let serialized
-        if (sigVersion === 2)
-            serialized = JSON.stringify(Object.keys(tmpMess).sort().reduce((o, k) => { o[k] = tmpMess[k]; return o }, {}))
-        else
-            serialized = JSON.stringify(tmpMess)
-        let hash = crypto.createHash('sha256').update(serialized).digest('hex')
-        let pub = consensus.getActiveLeaderKey(name)
-        if (pub && secp256k1.ecdsaVerify(
-            bs58.decode(sign),
-            Buffer.from(hash, 'hex'),
-            bs58.decode(pub))) {
-            cb(true)
-            return
-        }
-        // Transition fallback: before the hardfork, accept the other serialization too
-        if (!config.forceFinalize) {
+        try {
+            if (!message || !message.s || typeof message.s !== 'object'
+            || typeof message.s.s !== 'string' || typeof message.s.n !== 'string') {
+                cb(false)
+                return
+            }
+            let sign = message.s.s
+            let name = message.s.n
+            let sigVersion = message.s.v || 1
+            let tmpMess = cloneDeep(message)
+            delete tmpMess.s
+            let serialized
             if (sigVersion === 2)
-                serialized = JSON.stringify(tmpMess)
-            else
                 serialized = JSON.stringify(Object.keys(tmpMess).sort().reduce((o, k) => { o[k] = tmpMess[k]; return o }, {}))
-            hash = crypto.createHash('sha256').update(serialized).digest('hex')
-            if (pub && secp256k1.ecdsaVerify(
-                bs58.decode(sign),
-                Buffer.from(hash, 'hex'),
-                bs58.decode(pub))) {
+            else
+                serialized = JSON.stringify(tmpMess)
+            let hash = crypto.createHash('sha256').update(serialized).digest('hex')
+            let pub = null
+            try {
+                pub = consensus.getActiveLeaderKey
+                    ? consensus.getActiveLeaderKey(name) : null
+            } catch (e) {
+                pub = null
+            }
+            const verify = (hashHex) => {
+                try {
+                    if (typeof sign !== 'string' || !sign || typeof pub !== 'string' || !pub)
+                        return false
+                    const sig = bs58.decode(sign)
+                    const pubKey = bs58.decode(pub)
+                    if (!sig || !pubKey) return false
+                    return secp256k1.ecdsaVerify(
+                        sig, Buffer.from(hashHex, 'hex'), pubKey) === true
+                } catch (e) {
+                    return false
+                }
+            }
+            if (pub && verify(hash)) {
                 cb(true)
                 return
             }
+            // Transition fallback: before the hardfork, accept the other serialization too
+            if (!config.forceFinalize) {
+                if (sigVersion === 2)
+                    serialized = JSON.stringify(tmpMess)
+                else
+                    serialized = JSON.stringify(Object.keys(tmpMess).sort().reduce((o, k) => { o[k] = tmpMess[k]; return o }, {}))
+                hash = crypto.createHash('sha256').update(serialized).digest('hex')
+                if (pub && verify(hash)) {
+                    cb(true)
+                    return
+                }
+            }
+            cb(false)
+        } catch (e) {
+            // A malformed peer message must be a verification failure, never an
+            // uncaught exception from BS58/secp256k1.
+            cb(false)
         }
-        cb(false)
     },
 }
 

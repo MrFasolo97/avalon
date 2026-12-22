@@ -146,13 +146,20 @@ let transaction = {
         return false
     },
     isValid: (tx, ts, cb) => {
-        if (!tx) {
+        if (!tx || typeof tx !== 'object' || Array.isArray(tx)) {
             cb(false, 'no transaction'); return
         }
         // checking required variables one by one
         
         if (!validate.integer(tx.type, true, false)) {
             cb(false, 'invalid tx type'); return
+        }
+        // Unknown/unused transaction types (the type table contains a null at
+        // the unused type 9) must be rejected before any later code reads
+        // Transaction.transactions[tx.type].bsonValidate or verifies a signature.
+        if (!Transaction.transactions[tx.type]
+        || typeof Transaction.transactions[tx.type].validate !== 'function') {
+            cb(false, 'unknown transaction type'); return
         }
         if (!tx.data || typeof tx.data !== 'object') {
             cb(false, 'invalid tx data'); return

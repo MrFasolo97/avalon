@@ -60,6 +60,7 @@ const tests = [
     'recover-caught-up.js',
     'recover-buffer-drain.js',
     'recover-cursor.js',
+    'r43-false-head.js',
     'mine-block-cap.js',
     'rollback-checkpoint-gap.js',
     'rollback-no-double-apply.js',

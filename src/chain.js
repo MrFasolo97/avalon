@@ -727,8 +727,14 @@ let chain = {
             // deliberately bounded to the grace window: after it expires we MUST
             // propose again, otherwise a stale unfinalisable candidate would
             // freeze the chain forever (all-leaders-down recovery deadlock).
+            // R43: a peer's `pending_head` is an untrusted hint too. Only a
+            // status within the time/height plausibility budget may make this
+            // node yield; an implausible claim must never stop production.
             if (recentCatchUp && p2p.sockets && p2p.sockets.some(function(ws) {
-                return ws && ws.node_status && ws.node_status.pending_head >= height
+                return ws && ws.node_status
+                    && (!p2p.isPeerPendingHeadPlausible
+                        || p2p.isPeerPendingHeadPlausible(ws.node_status))
+                    && ws.node_status.pending_head >= height
             })) {
                 logr.warn('Recently recovered node yields: a peer already has a candidate for ' + height)
                 return

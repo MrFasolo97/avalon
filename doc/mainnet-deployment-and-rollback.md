@@ -48,7 +48,7 @@ Three non-negotiables:
 | Absence accounting | streaks, **soft jail** (no slashing), `leaderHealth.js` | S — `leaderHealth.js` | derived state |
 | Rotation replacement | top-`L` minus jailed + **standby promotion** | H — `chain.js` `activeLeaderSet`/`standbyLeaderSet` | **yes — hard fork** |
 | Determinism fixes | canonical leader order (F6), epoch-schedule persistence (F7), one-proposer-per-round, halt stagger | S — `chain.js` `generateLeaders`/`minerWorker` | schedule-affecting |
-| Halt recovery | deterministic force-finalize rank + `FF_FETCH`/`FF_BLOCK`, monotone votes, `haltBreaker` recovery round | S — `consensus.js`, `p2p.js` | local recovery policy only (env `HALT_BREAKER=0`; never changes quorum/candidate selection; must be uniform or unset) |
+| Halt recovery | deterministic force-finalize rank + `FF_FETCH`/`FF_BLOCK`, monotone votes; `haltBreaker` ships disabled for the mainnet resume and, when explicitly enabled, requires non-movable COMMIT quorum | S — `consensus.js`, `p2p.js` | local recovery policy only (H_S `haltBreaker: false`; env `HALT_BREAKER=0`; no 3/5 finalization; must be uniform or unset) |
 | Proposal relay | `NEW_BLOCK` validated first (hash, height window, signature, scheduled miner, dedupe), then re-broadcast to peers behind the height | S — `p2p.js` | none (wire format unchanged) |
 | Catch-up retry | every pending `QUERY_BLOCK` is tracked per height; the oldest unanswered height above the head is retried from the real head | S — `p2p.js` | none |
 | Observability | `/consensus`, `/debug/statehash`, `/metrics`, `/events`, additive `/schedule` `/leader` `/allminers` `/block`; `scripts/avalon-watch.js` | S — `src/http/*` | none |
@@ -94,7 +94,7 @@ entries (values already in the tree — do **not** edit without re-review):
     skipRecording: true, skipStrict: false,   // warn mode
     quorumMin: 3, quorumEligibility: 'lastTurn',
     jailMissThreshold: 30, jailBlocks: 200, jailBackoffMax: 4,
-    haltBreaker: true, haltBreakerMs: 21000,
+    haltBreaker: false, haltBreakerMs: 21000,
     leaderStandbys: 5
 },
 13377670: {                       // Q1 — restore the tx limits 241600 dropped
@@ -161,7 +161,7 @@ const c=require("./src/config.js");
 const s=c.read(13325000), h=c.read(13400000), e=c.read(13330000);
 console.log("S:",s.skipRecording,s.skipStrict,s.haltBreaker,"| H:",h.skipStrict,h.standbyEnabled,
 "| econs:",e.rewardPoolYearlyRate||"absent")'
-# expected: S: true false true | H: true true | econs: absent
+# expected: S: true false false | H: true true | econs: absent
 
 # 3. Quality gates on the tagged tree (same as CI)
 npm ci
@@ -250,16 +250,20 @@ Do **not** truncate anything as part of this upgrade: the halt is the cutover, n
 ## 7. Environment variables for this release
 
 In addition to the v2.0.3 set (`CORS_ORIGIN`, `HTTP_HOST`, `TRUST_PROXY`, `ADMIN_TOKEN`,
-`LOG_ADMIN_TOKEN` — see the migration runbook §S3), the Layer S/H release adds these. Only
-`HALT_BREAKER` changes node behaviour **only** by gating the time-triggered recovery
-round; it never changes the force-finalize quorum, candidate ranking or finality rule.
-It must therefore be identical on every node (or unset on every node). The rest are
-paths/opt-ins. (The S1′ gates `singleVote`/`qcEnforce` are **chain config**, not env —
-see the row below.)
+`LOG_ADMIN_TOKEN` — see the migration runbook §S3), the Layer S/H release adds these.
+`HALT_BREAKER` is an operational switch for the recovery round, not a chain rule; it
+gates only the time-triggered breaker on the node where it is set and must be identical
+on every node. The mainnet resume ships with the breaker disabled in chain config
+(`config.history[13325000].haltBreaker: false`) and the recommended ship value is `0`.
+Even when explicitly enabled on a testnet/overlay stack, R45 requires a quorum of
+non-movable COMMIT votes (the same `blockQuorum`, 4/5 on five leaders) and refuses any
+conflicting observed or local COMMIT evidence — a 3/5 set of movable force-finalize
+respondents is never sufficient. The rest are paths/opt-ins. (The S1′ gates
+`singleVote`/`qcEnforce` are **chain config**, not env — see the row below.)
 
 | Variable | Default | Ship value | Meaning |
 |---|---|---|---|
-| `HALT_BREAKER` | on (when `config.haltBreaker`) | leave unset on every node | `0` disables **only** the 21 s halt-breaker recovery round on that node. It does **not** lower the 2/3 FF quorum (4/5), change candidate selection, or enable any sub-quorum fallback. Never set it on a subset of the fleet: mixed nodes take different recovery paths at the same height. If an incident requires suppression, set `0` on **all** nodes before the window; otherwise leave unset. See §9. |
+| `HALT_BREAKER` | off on mainnet (`config.haltBreaker: false` at `H_S`); can be enabled by the testnet overlay | `0` on every node | `0` disables the 21 s halt-breaker recovery round on that node. The breaker never finalizes with 3/5 movable respondents: when enabled it requires a non-movable COMMIT quorum (4/5 with five leaders) and refuses blocks contradicting observed/local COMMIT evidence. Never set it on a subset of the fleet: mixed nodes take different recovery paths at the same height. See §9. |
 | `CONSENSUS_SINGLE_VOTE` | **off** | **deprecated — do not set** | S1′ single-vote is **chain config** (`config.singleVote`), **not** an env var: a per-node switch would let one node refuse its own votes and diverge. It is **OFF until block `14,000,000`** (`false` in `config.history[0]`, `true` in the `14000000` entry) — verify `/consensus` reports `singleVote: false` before that height and `true` from it. Same rule for `QC_ENFORCE` → `config.qcEnforce` (still off). |
 | `QC_SHADOW` | off | `1` recommended | enables the read-only vote-ledger observer (logs `QC-*`, refuses nothing) |
 | `VOTE_STATE_PATH` | `./state/vote_state.json` | leave default | crash-safe vote record (local file, never chain data) |
@@ -271,11 +275,14 @@ see the row below.)
 | `LEADER_STATS` | off | `1` optional | per-leader produced/missed/jail counters |
 
 `HALT_BREAKER` is an operational switch for the recovery round, **not** a consensus rule.
-Force-finalize always requires the normal 2/3 FF quorum (4 of 5 eligible leaders); there is
-no simple-majority or sub-quorum fallback when the breaker is disabled. With `HALT_BREAKER=0`
-an exhausted backoff without quorum leaves the chain halted and retries until 4/5 signed
-votes are available again — that is the G12 behaviour. Use the switch uniformly on every node
-or not at all; on mainnet leave it unset.
+The mainnet resume ships with it disabled (`haltBreaker: false` at `H_S`, `HALT_BREAKER=0`
+on every node). Force-finalize still requires the normal 2/3 FF quorum (4 of 5 eligible
+leaders); there is no simple-majority, sub-quorum, or 3/5 fallback. If an operator
+explicitly enables the breaker on a testnet stack, R45 makes it require the same
+non-movable COMMIT quorum over the eligible set (4/5 with five leaders) and reject any
+conflicting observed/local COMMIT evidence. With the breaker disabled an exhausted
+backoff without quorum leaves the chain halted and retries until 4/5 signed votes are
+available again — that is the G12 behaviour. Use the switch uniformly on every node.
 
 `AUTO_ROLLBACK=1` is recommended **only on non-leader/sync nodes**. Snapshots are copied
 server-side with MongoDB `$out` (driver 4.17.2 / server 6.x; a bounded temp+rename fallback
@@ -400,13 +407,13 @@ chain stalls:
 
 1. **Collect** logs (`/logs`, `grep "Hard Fork\|halt\|force"`), `/consensus`, `/debug/statehash`
    on every node. Do **not** restart divergent nodes individually.
-2. **Halt breaker**: if the freeze is a same-round double death, the breaker runs a recovery
-   round after `haltBreakerMs` (21 s) and finalises with the unanimity of the remaining eligible
-   set — no operator action. If you need to suppress it, set `HALT_BREAKER=0` on **all** nodes
-   before the window, never on a subset. With the breaker off there is no sub-quorum fallback:
-   the chain stays halted until the normal 2/3 FF quorum is available again. In G12 the
-   deterministic halt is followed by a clean resume once the missing leaders return and the
-   signed votes reach 4/5 again.
+2. **Halt breaker (disabled on mainnet)**: the resume ships with `haltBreaker: false`
+   (`HALT_BREAKER=0` uniformly), so there is no sub-quorum fallback: the chain stays halted
+   until the normal 2/3 FF quorum is available again. On a testnet overlay that explicitly
+   enables it, R45 requires a non-movable COMMIT quorum (4/5 with five leaders) and refuses
+   any conflicting observed/local COMMIT evidence; 3/5 force-finalize respondents cannot
+   finalize. In G12 the deterministic halt is followed by a clean resume once the missing
+   leaders return and the signed votes reach 4/5 again.
 3. **Soft jail**: a leader jailed by 30 consecutive on-chain misses is only *demoted*; it is
    reinstated automatically after `jailBlocks` (200) or immediately via a heartbeat (no fee,
    existing tx type 18):
@@ -447,7 +454,7 @@ the standby heights — must be settled before the artifact is published (§4/§
 - [ ] P2P port reachable from the internet; HTTP port per policy.
 - [ ] `git checkout <tag>` + `npm ci`; `git describe --tags` matches the coordinator's.
 - [ ] `state/` directory exists and is writable (vote_state.json + schedule.json).
-- [ ] `HALT_BREAKER` unset on every node (or uniformly `0` only for a coordinated breaker-off drill/incident), `QC_SHADOW=1`; no S1′ env set. `GET /consensus` shows the expected `singleVote` for the current height (`false` before `14,000,000`, `true` from it), `qcEnforce: false` and the same `haltBreaker` flag on every node.
+- [ ] `HALT_BREAKER=0` uniformly on every node (mainnet ships disabled at `H_S`); `QC_SHADOW=1`; no S1′ env set. `GET /consensus` shows the expected `singleVote` for the current height (`false` before `14,000,000`, `true` from it), `qcEnforce: false` and the same `haltBreaker` flag (`false` on mainnet) on every node.
 - [ ] Backups taken: `blocks.bson` + index, Mongo dump, `.env`, previous commit.
 
 **Launch day — checkpoints**

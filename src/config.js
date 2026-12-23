@@ -281,7 +281,11 @@ let config = {
             jailMissThreshold: 30,
             jailBlocks: 200,
             jailBackoffMax: 4,
-            haltBreaker: true,
+            // R45: mainnet resume ships with the halt breaker disabled. The
+            // testnet overlay can opt in explicitly; even then runHaltBreaker
+            // requires a non-movable COMMIT quorum and refuses conflicting
+            // COMMIT evidence (no 3/5 fallback).
+            haltBreaker: false,
             haltBreakerMs: 21000,
             leaderStandbys: 5
         },

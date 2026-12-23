@@ -32,6 +32,7 @@ if (typeof global.leaderHealth === 'undefined')
     global.leaderHealth = { snapshot: () => ({}) }
 
 const consensus = require('../src/consensus')
+const consensusQuorum = require('../src/consensusQuorum')
 const events = require('../src/events')
 
 let passed = 0
@@ -52,9 +53,17 @@ function reset() {
     consensus.possBlocks = []
     consensus.ffProposals = null
     consensus.finalizing = false
+    consensus.resetVoteProofs()
+    consensus._localFinalizedHeight = null
+    consensus._localFinalizedHash = null
     if (consensus.haltBreakerTimeout) {
         clearTimeout(consensus.haltBreakerTimeout)
         consensus.haltBreakerTimeout = null
+    }
+    if (consensus.haltBreakerRetry) {
+        clearTimeout(consensus.haltBreakerRetry)
+        consensus.haltBreakerRetry = null
+        consensus.haltBreakerRetryHeight = null
     }
     if (consensus.forceFinalizeTimeout) {
         clearTimeout(consensus.forceFinalizeTimeout)
@@ -100,7 +109,8 @@ test('runHaltBreaker finalizes when all eligible leaders agree unanimously', () 
     reset()
     testEligible = ['alice', 'bob', 'carol']
     consensus.possBlocks = [
-        { block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 } },
+        { block: { _id: 1, hash: 'a', miner: 'alice', timestamp: 1000 },
+            [consensusQuorum.COMMIT]: ['alice', 'bob', 'carol'] },
         { block: { _id: 1, hash: 'b', miner: 'bob', timestamp: 2000 } }
     ]
     consensus.ffProposals = {
@@ -179,7 +189,8 @@ test('runHaltBreaker fires on the fresh unanimous set after the dead age out', (
     ]
     const stale = Date.now() - 300000
     const now = Date.now()
-    // dead node stale; three live nodes unanimous
+    // dead node stale; three live nodes non-movably COMMIT the same block
+    consensus.possBlocks[0][consensusQuorum.COMMIT] = ['bob', 'carol', 'dave']
     consensus.ffProposals = {
         height: 1,
         proposals: {},
@@ -189,8 +200,66 @@ test('runHaltBreaker fires on the fresh unanimous set after the dead age out', (
     testEligible = ['dead', 'bob', 'carol', 'dave']
     applied = null
     consensus.runHaltBreaker(1)
-    assert.ok(applied, 'fresh unanimity of the remaining three should fire')
+    assert.ok(applied, 'fresh quorum of non-movable COMMIT votes should fire')
     assert.strictEqual(applied.winner.block.hash, 'a')
+})
+
+console.log('\n--- R45: halt breaker quorum safety ---')
+
+test('runHaltBreaker refuses 3/5 force-finalize respondents without COMMIT quorum', () => {
+    reset()
+    testEligible = ['l1', 'l2', 'l3', 'l4', 'l5']
+    consensus.possBlocks = [
+        { block: { _id: 1, hash: 'x', miner: 'l2', timestamp: 1000 } }
+    ]
+    consensus.ffProposals = {
+        height: 1,
+        proposals: {},
+        respondents: { l1: 'x', l2: 'x', l3: 'x' },
+        respondentTs: { l1: Date.now(), l2: Date.now(), l3: Date.now() }
+    }
+    applied = null
+    consensus.runHaltBreaker(1)
+    assert.strictEqual(applied, null,
+        'movable t:7 respondents at 3/5 must not finalize without non-movable COMMIT support')
+})
+
+test('4 COMMIT votes on Y + partition + 3 respondents on X cannot finalize X', () => {
+    reset()
+    events._reset()
+    testEligible = ['l1', 'l2', 'l3', 'l4', 'l5']
+    const blockX = { _id: 1, hash: 'x', miner: 'l2', timestamp: 1000 }
+    const blockY = { _id: 1, hash: 'y', miner: 'l3', timestamp: 2000 }
+    consensus.possBlocks = [
+        { block: blockX },
+        { block: blockY, [consensusQuorum.COMMIT]: ['l1', 'l2', 'l3', 'l4'] }
+    ]
+    consensus.ffProposals = {
+        height: 1,
+        proposals: { x: { block: blockX }, y: { block: blockY } },
+        respondents: { l1: 'x', l2: 'x', l3: 'x' },
+        respondentTs: { l1: Date.now(), l2: Date.now(), l3: Date.now() }
+    }
+    applied = null
+    consensus.runHaltBreaker(1)
+    assert.strictEqual(applied, null,
+        'X must not be finalized against a 4/5 COMMIT quorum on Y')
+    assert.deepStrictEqual(events.list({ type: 'halt-breaker-fired' }), [],
+        'no halt-breaker-fired event may be emitted for a conflicting block')
+})
+
+test('a 4/5 non-movable COMMIT quorum still fires the breaker', () => {
+    reset()
+    testEligible = ['l1', 'l2', 'l3', 'l4', 'l5']
+    consensus.possBlocks = [
+        { block: { _id: 1, hash: 'x', miner: 'l2', timestamp: 1000 },
+            [consensusQuorum.COMMIT]: ['l1', 'l2', 'l3', 'l5'] }
+    ]
+    applied = null
+    consensus.runHaltBreaker(1)
+    assert.ok(applied)
+    assert.strictEqual(applied.height, 1)
+    assert.strictEqual(applied.winner.block.hash, 'x')
 })
 
 test('HALT_BREAKER=0 disables the breaker even when chain config enables it', () => {
@@ -210,6 +279,14 @@ test('HALT_BREAKER=0 disables the breaker even when chain config enables it', ()
         else process.env.HALT_BREAKER = savedEnv
         config.haltBreaker = true
     }
+})
+
+test('mainnet resume config disables the halt breaker at H_S', () => {
+    const mainnetConfig = require('../src/config.js')
+    assert.strictEqual(mainnetConfig.read(13325000).haltBreaker, false,
+        'H_S must ship haltBreaker disabled for the mainnet resume policy')
+    assert.strictEqual(mainnetConfig.read(13400000).haltBreaker, false,
+        'the Layer H height must not re-enable it implicitly')
 })
 
 test('partition + honest monotone re-vote cannot finalize two blocks with HALT_BREAKER=0', () => {

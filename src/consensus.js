@@ -1681,6 +1681,68 @@ let consensus = {
         if (consensus.haltBreakerTimeout.unref)
             consensus.haltBreakerTimeout.unref()
     },
+    // R45: COMMIT votes are the non-movable finality evidence. Force-finalize
+    // respondents are intentionally NOT used as safety proof here: a t:7 vote
+    // may move to a better-ranked candidate, so it cannot prove that a
+    // competing block will never gather a quorum. Evidence is de-duplicated by
+    // eligible signer and accepts signed proofs, possBlock COMMIT tallies and
+    // both vote ledgers.
+    _commitEvidenceAt: (height, eligible) => {
+        const evidence = new Map()
+        const eligibleSet = new Set(Array.isArray(eligible) ? eligible : [])
+        if (eligibleSet.size === 0) return evidence
+        const add = (hash, signer) => {
+            if (typeof hash !== 'string' || !hash) return
+            if (typeof signer !== 'string' || !signer || !eligibleSet.has(signer)) return
+            let set = evidence.get(hash)
+            if (!set) {
+                set = new Set()
+                evidence.set(hash, set)
+            }
+            set.add(signer)
+        }
+        const proofsAtHeight = consensus.voteProofs && consensus.voteProofs.get(height)
+        if (proofsAtHeight)
+            for (const [hash, bySigner] of proofsAtHeight) {
+                if (!bySigner) continue
+                const signers = bySigner instanceof Map
+                    ? Array.from(bySigner.keys())
+                    : Array.isArray(bySigner)
+                        ? bySigner.map(e => (e && e.s && e.s.n) || e)
+                        : []
+                for (const signer of signers) add(hash, signer)
+            }
+
+        for (const pb of consensus.possBlocks || []) {
+            if (!pb || !pb.block || pb.block._id !== height) continue
+            const commits = pb[consensusQuorum.COMMIT]
+            if (!Array.isArray(commits)) continue
+            for (const signer of commits) add(pb.block.hash, signer)
+        }
+        const addLedger = (ledger) => {
+            if (!ledger || !ledger.votes || typeof ledger.votes.keys !== 'function') return
+            for (const key of ledger.votes.keys()) {
+                const parts = String(key).split(':')
+                if (parts.length !== 3 || Number(parts[0]) !== height
+                || Number(parts[2]) !== consensusQuorum.COMMIT) continue
+                const byHash = ledger.votes.get(key)
+                if (!byHash) continue
+                for (const [hash, signers] of byHash)
+                    for (const signer of signers) add(hash, signer)
+            }
+        }
+        addLedger(consensus.ownVoteLedger)
+        addLedger(consensus.peerVoteLedger)
+        return evidence
+    },
+    _commitConflictsAt: (height, winnerHash, eligible) => {
+        const conflicts = []
+        const evidence = consensus._commitEvidenceAt(height, eligible)
+        for (const [hash, signers] of evidence)
+            if (hash !== winnerHash && signers.size > 0)
+                conflicts.push({ hash: hash, signers: Array.from(signers) })
+        return conflicts
+    },
     runHaltBreaker: (height) => {
         consensus.haltBreakerTimeout = null
         if (!haltBreakerEnabled()) return
@@ -1702,11 +1764,11 @@ let consensus = {
         // waiting for it would freeze the chain forever on a same-round double
         // death — which is exactly the case the breaker exists for.
         //
-        // Fork-safety bound: firing with r respondents is safe iff the nodes
-        // that did NOT respond cannot, on their own, form a competing quorum:
-        //   E - r < q  =>  r > E - q
-        // With E=5/q=4 that means r >= 2, and the hard floor of 3 (quorumMin)
-        // keeps the breaker to "the whole remaining set".
+        // R45: do not use movable force-finalize respondents to decide finality.
+        // The winner must carry a quorum of non-movable COMMIT votes over the
+        // eligible set, and no conflicting COMMIT evidence may exist at this
+        // height. This prevents a 3/5 breaker finality from overlapping a 4/5
+        // COMMIT quorum on another block.
         const now = Date.now()
         const ownName = process.env.NODE_OWNER
 
@@ -1729,52 +1791,40 @@ let consensus = {
             }))
         }
 
-        // Count only RECENT votes: a node that goes down stops refreshing its
-        // timestamp and drops out after `freshWindow`, so it no longer blocks
-        // unanimity. Stale votes from dead nodes were the other half of the bug.
-        const proposal = consensus.ffProposals && consensus.ffProposals.height === height
-            ? consensus.ffProposals
-            : null
-        const allRespondents = (proposal && proposal.respondents) || {}
-        const tsMap = (proposal && proposal.respondentTs) || {}
-        const freshWindow = 2 * (config.haltBreakerMs || 21000)
-        const respondents = {}
-        for (const name of Object.keys(allRespondents))
-            // a vote with no timestamp is treated as fresh (can't age it out)
-            if (!tsMap[name] || now - tsMap[name] <= freshWindow) respondents[name] = allRespondents[name]
-
-        const respondentNames = Object.keys(respondents)
+        const winner = candidates[0]
         const quorum = consensusQuorum.blockQuorum(eligible.length, config.quorumMin)
-        const missing = eligible.filter(n => respondentNames.indexOf(n) === -1)
-        const enough = respondentNames.length >= 3 && respondentNames.length > eligible.length - quorum
-        if (!enough) {
-            logr.warn('Halt breaker cannot fire for height ' + height + ': only '
-                + respondentNames.length + '/' + eligible.length + ' respondents'
-                + (missing.length ? ' (missing ' + missing.join(',') + ')' : '')
-                + ', need >= 3 and > E-q (' + (eligible.length - quorum) + ')')
+        const evidence = consensus._commitEvidenceAt(height, eligible)
+        const support = evidence.get(winner.block.hash) || new Set()
+        const conflicts = consensus._commitConflictsAt(height, winner.block.hash, eligible)
+        const localConflict = consensus._localFinalizedHeight === height
+            && consensus._localFinalizedHash
+            && consensus._localFinalizedHash !== winner.block.hash
+        const missing = eligible.filter(n => !support.has(n))
+        if (conflicts.length > 0 || localConflict) {
+            logr.warn('Halt breaker cannot fire for height ' + height
+                + ': conflicting COMMIT evidence '
+                + (localConflict ? 'local finality ' + consensus._localFinalizedHash : '')
+                + (conflicts.length ? ' ' + conflicts.map(c => c.hash.substr(0, 8)).join(',') : ''))
+            consensus.scheduleHaltBreakerRetry(height)
+            return
+        }
+        if (support.size < quorum) {
+            logr.warn('Halt breaker cannot fire for height ' + height + ': non-movable COMMIT support '
+                + support.size + '/' + eligible.length
+                + ' (need quorum ' + quorum + ', no 3/5 fallback)'
+                + (missing.length ? ' (missing ' + missing.join(',') + ')' : ''))
             // Re-arm: the missing nodes may still show up. One tracked chain only.
             consensus.scheduleHaltBreakerRetry(height)
             return
         }
 
-        const hashVotes = {}
-        for (const hash of Object.values(respondents))
-            hashVotes[hash] = (hashVotes[hash] || 0) + 1
-        const bestHash = Object.keys(hashVotes).reduce((a, b) => hashVotes[a] > hashVotes[b] ? a : b)
-        if (hashVotes[bestHash] !== respondentNames.length) {
-            logr.warn('Halt breaker cannot fire for height ' + height + ': split vote', hashVotes)
-            consensus.scheduleHaltBreakerRetry(height)
-            return
-        }
-
-        const winner = candidates.find(c => c.block.hash === bestHash) || candidates[0]
+        const signers = Array.from(support)
         logr.warn('Halt breaker firing for height ' + height + '#' + winner.block.hash.substr(0, 8)
-            + ' with unanimity ' + respondentNames.length + '/' + respondentNames.length
-            + ' of the remaining leaders (eligible ' + eligible.length + '='
-            + respondentNames.join(',') + (missing.length ? ' missing ' + missing.join(',') : '') + ')')
+            + ' with non-movable COMMIT quorum ' + signers.length + '/' + eligible.length
+            + ' (' + signers.join(',') + (missing.length ? '; missing ' + missing.join(',') : '') + ')')
         events.emit('halt-breaker-fired', 'warn', {
             height: height, hash: winner.block.hash, miner: winner.block.miner,
-            respondents: respondentNames, eligible: eligible.length, missing: missing
+            respondents: signers, eligible: eligible.length, missing: missing
         })
         consensus._applyForceFinalize(height, winner, 0)
     },
@@ -2141,6 +2191,22 @@ let consensus = {
     _applyForceFinalize: (height, winner, retryCount) => {
         if (!winner || !winner.block) {
             logr.error('Force finalize has no valid winner for height ' + height + ', skipping')
+            consensus.finalizing = false
+            return
+        }
+        // R45: never apply a block that contradicts non-movable COMMIT evidence
+        // or the local finality floor.
+        const eligibleAtHeight = consensus.eligibleLeaders(height)
+        const commitConflicts = consensus._commitConflictsAt(height, winner.block.hash, eligibleAtHeight)
+        if (commitConflicts.length > 0
+        || (consensus._localFinalizedHeight === height && consensus._localFinalizedHash
+            && consensus._localFinalizedHash !== winner.block.hash)) {
+            logr.error('Force finalize refused for height ' + height + '#' + winner.block.hash.substr(0, 8)
+                + ': conflicting COMMIT evidence'
+                + (commitConflicts.length ? ' ' + commitConflicts.map(c => c.hash.substr(0, 8)).join(',') : '')
+                + (consensus._localFinalizedHeight === height && consensus._localFinalizedHash
+                    && consensus._localFinalizedHash !== winner.block.hash
+                    ? ' local-finality ' + String(consensus._localFinalizedHash).substr(0, 8) : ''))
             consensus.finalizing = false
             return
         }
